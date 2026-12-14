@@ -1,0 +1,248 @@
+name: Godot reconstructed environment gameplay rules smoke
+on:
+  push:
+    branches: [qa/godot-public-dependency-smoke]
+    paths: [.github/workflows/godot-reconstructed-gameplay-smoke.yml]
+  workflow_dispatch:
+permissions:
+  actions: read
+jobs:
+  playable:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      LIBGL_ALWAYS_SOFTWARE: "1"
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Assemble reconstructed environment with declarative gameplay rules and replay inputs
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p game
+          gh run download 49376538209 -R "$GITHUB_REPOSITORY" -n gsplat-mesh-bridge-fixture -D game
+          echo "9ce842ad8a60d0b0643a640789e573e9e6a2d0f3d231ce4be9a112b4b8fd269c  game/mesh.glb" | sha256sum -c
+          curl -fLsS --retry 2 --max-time 120 https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip -o godot.zip
+          echo "02ec53d1cc7dbb9cc6355393c61b9ab43d1244751a124f10248a4802830788cd  godot.zip" | sha256sum -c
+          unzip -q godot.zip
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb xauth libgl1-mesa-dri
+          cat > game/project.godot <<'EOF'
+          config_version=5
+          [application]
+          config/name="PublicReconstructedGameplay"
+          run/main_scene="res://main.tscn"
+          [display]
+          window/size/viewport_width=640
+          window/size/viewport_height=480
+          [rendering]
+          renderer/rendering_method="gl_compatibility"
+          EOF
+          cat > game/main.tscn <<'EOF'
+          [gd_scene load_steps=2 format=3]
+          [ext_resource type="Script" path="res://main.gd" id="1"]
+          [node name="Game" type="Node3D"]
+          script = ExtResource("1")
+          EOF
+          cat > game/rules.json <<'EOF'
+          {"walk_speed":2.0,"drive_speed":4.0,"entry_distance":1.5,"checkpoint_x":3.2,"barrier_x":5.5}
+          EOF
+          cat > game/main.gd <<'GD'
+          extends Node3D
+          var player: CharacterBody3D
+          var car: CharacterBody3D
+          var camera: Camera3D
+          var rules: Dictionary
+          var mode: String = "WALK"
+          var latch: bool = false
+          var checkpoint: bool = false
+          var test_mode: bool = false
+          var imported_count: int = 0
+          
+          func add_key(action: String, key: Key):
+              if not InputMap.has_action(action):
+                  InputMap.add_action(action)
+              var ev = InputEventKey.new()
+              ev.physical_keycode = key
+              InputMap.action_add_event(action, ev)
+          func material(color: Color):
+              var m = StandardMaterial3D.new()
+              m.albedo_color = color
+              return m
+          func make_body(pos: Vector3, size: Vector3, color: Color):
+              var b = CharacterBody3D.new()
+              b.position = pos
+              var sh = CollisionShape3D.new()
+              var box = BoxShape3D.new()
+              box.size = size
+              sh.shape = box
+              b.add_child(sh)
+              var mesh = MeshInstance3D.new()
+              var bm = BoxMesh.new()
+              bm.size = size
+              mesh.mesh = bm
+              mesh.material_override = material(color)
+              b.add_child(mesh)
+              add_child(b)
+              return b
+          func static_box(pos: Vector3, size: Vector3, color: Color):
+              var b = StaticBody3D.new()
+              b.position = pos
+              var sh = CollisionShape3D.new()
+              var box = BoxShape3D.new()
+              box.size = size
+              sh.shape = box
+              b.add_child(sh)
+              var m = MeshInstance3D.new()
+              var bm = BoxMesh.new()
+              bm.size = size
+              m.mesh = bm
+              m.material_override = material(color)
+              b.add_child(m)
+              add_child(b)
+          func collect(n: Node, result: Array[MeshInstance3D]):
+              if n is MeshInstance3D and n.mesh != null:
+                  result.append(n)
+              for c in n.get_children():
+                  collect(c,result)
+          func import_environment():
+              var doc = GLTFDocument.new()
+              var state = GLTFState.new()
+              if doc.append_from_file(ProjectSettings.globalize_path("res://mesh.glb"),state) != OK:
+                  return false
+              var world = doc.generate_scene(state)
+              if world == null:
+                  return false
+              var holder = Node3D.new()
+              add_child(holder)
+              holder.add_child(world)
+              var meshes: Array[MeshInstance3D] = []
+              collect(world,meshes)
+              if meshes.is_empty():
+                  return false
+              var bounds = meshes[0].global_transform * meshes[0].get_aabb()
+              for m in meshes:
+                  bounds = bounds.merge(m.global_transform * m.get_aabb())
+              var s = 3.0 / max(bounds.size.x,max(bounds.size.y,bounds.size.z))
+              holder.scale = Vector3.ONE*s
+              holder.position = Vector3(-2,1.3,-4) - bounds.get_center()*s
+              for m in meshes:
+                  m.create_trimesh_collision()
+                  imported_count += 1
+              return true
+          func _ready():
+              test_mode = "--qa" in OS.get_cmdline_user_args()
+              rules = JSON.parse_string(FileAccess.get_file_as_string("res://rules.json"))
+              if not import_environment():
+                  push_error("Reconstructed environment import failed")
+                  get_tree().quit(1)
+                  return
+              add_key("right",KEY_D);add_key("left",KEY_A);add_key("forward",KEY_W);add_key("back",KEY_S);add_key("interact",KEY_E)
+              static_box(Vector3(0,-.25,0),Vector3(18,.5,14),Color(.25,.28,.31))
+              static_box(Vector3(float(rules["barrier_x"]),1,0),Vector3(.4,2,3),Color(.8,.65,.15))
+              player = make_body(Vector3(0,.5,0),Vector3(.45,1,.45),Color(.2,.8,.3))
+              car = make_body(Vector3(2,.5,0),Vector3(1.3,1,.85),Color(.8,.15,.1))
+              var env = WorldEnvironment.new()
+              env.environment = Environment.new()
+              env.environment.background_mode = Environment.BG_COLOR
+              env.environment.background_color = Color(.48,.68,.86)
+              env.environment.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+              env.environment.ambient_light_color = Color.WHITE
+              env.environment.ambient_light_energy = .8
+              add_child(env)
+              var light = DirectionalLight3D.new()
+              light.rotation_degrees = Vector3(-45,-35,0)
+              add_child(light)
+              camera = Camera3D.new()
+              add_child(camera)
+              camera.current = true
+              if test_mode:
+                  call_deferred("qa")
+          func _physics_process(delta: float):
+              if player == null or car == null or camera == null:
+                  return
+              var pressed = Input.is_action_pressed("interact")
+              if pressed and not latch:
+                  if mode == "WALK" and player.position.distance_to(car.position) <= float(rules["entry_distance"]):
+                      mode = "DRIVE"
+                      player.hide()
+                      player.collision_layer = 0
+                      player.collision_mask = 0
+                  elif mode == "DRIVE":
+                      mode = "WALK"
+                      player.position = car.position+Vector3(0,0,1.5)
+                      player.collision_layer = 1
+                      player.collision_mask = 1
+                      player.show()
+              latch = pressed
+              var actor: CharacterBody3D = player if mode=="WALK" else car
+              var d = Input.get_vector("left","right","forward","back")
+              var speed = float(rules["walk_speed"] if mode=="WALK" else rules["drive_speed"])
+              actor.velocity.x = d.x*speed
+              actor.velocity.z = d.y*speed
+              actor.velocity.y -= 9.8*delta
+              actor.move_and_slide()
+              if mode=="DRIVE" and car.position.x >= float(rules["checkpoint_x"]):
+                  checkpoint = true
+              camera.position = actor.position+Vector3(0,4,6)
+              camera.look_at(actor.position)
+          func ticks(n: int):
+              for i in range(n):
+                  await get_tree().physics_frame
+              await get_tree().process_frame
+          func check(ok: bool, msg: String):
+              if not ok:
+                  printerr("FAIL "+msg)
+                  get_tree().quit(1)
+                  return false
+              print("PASS "+msg)
+              return true
+          func capture(name: String):
+              await get_tree().process_frame
+              await RenderingServer.frame_post_draw
+              var im = get_viewport().get_texture().get_image()
+              if im == null or im.is_empty():
+                  return false
+              return im.save_png("user://"+name+".png")==OK
+          func qa():
+              await ticks(8)
+              if not check(imported_count>0,"reconstructed environment imported with collision"): return
+              if not check(await capture("walk-start"),"native starting frame"): return
+              Input.action_press("right")
+              await ticks(30)
+              Input.action_release("right")
+              if not check(player.position.x>.85 and player.position.x<1.4,"walk input changes position"): return
+              Input.action_press("interact")
+              await ticks(4)
+              Input.action_release("interact")
+              await ticks(2)
+              if not check(mode=="DRIVE" and not player.visible,"vehicle enter state"): return
+              Input.action_press("right")
+              await ticks(100)
+              Input.action_release("right")
+              if not check(checkpoint and car.position.x>3.2 and car.position.x<5.0,"drive input and barrier collision, checkpoint"): return
+              if not check(await capture("drive"),"native driving frame"): return
+              Input.action_press("interact")
+              await ticks(4)
+              Input.action_release("interact")
+              await ticks(4)
+              if not check(mode=="WALK" and player.visible and player.position.z>1.2,"vehicle exit state"): return
+              if not check(await capture("walk-exit"),"native exit frame"): return
+              print("GAME_RULES_RECEIPT "+JSON.stringify({"mode":mode,"checkpoint":checkpoint,"car_x":car.position.x,"player_z":player.position.z,"imported_meshes":imported_count,"native_frames":3}))
+              get_tree().quit(0)
+          GD
+          timeout 90s xvfb-run -a ./Godot_v4.5.1-stable_linux.x86_64 --path game --rendering-method gl_compatibility --audio-driver Dummy -- --qa
+          mkdir evidence
+          cp "$HOME/.local/share/godot/app_userdata/PublicReconstructedGameplay/"*.png evidence/
+          sha256sum evidence/*.png
+          test "$(sha256sum evidence/*.png | cut -d ' ' -f1 | sort -u | wc -l)" -eq 3
+          rm -rf game/.godot
+      - name: Preserve editable playable project and actual screenshots
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: godot-reconstructed-gameplay-project
+          path: |
+            ${{ runner.temp }}/game/
+            ${{ runner.temp }}/evidence/
+          retention-days: 1
