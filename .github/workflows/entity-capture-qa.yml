@@ -39,7 +39,7 @@ jobs:
           python -m playwright install --with-deps chromium
           sudo apt-get install -y xvfb ffmpeg
       - name: Record actual 60 FPS moving display and verify cadence
-        run: xvfb-run -a -s '-screen 0 960x540x24 -ac +extension GLX' python qa/entity-qa/capture_rate_qa.py evidence --seconds 10 --fps 60
+        run: xvfb-run -a -s '-screen 0 1280x720x24 -ac +extension GLX' python qa/entity-qa/capture_rate_qa.py evidence --seconds 10 --fps 60
       - uses: actions/upload-artifact@v4
         if: always()
         with:
