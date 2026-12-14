@@ -165,26 +165,31 @@ def run(original,priors,field,poses,generation=0,resume=None):
    for p,a in zip(params,additions):
     p.grad=None;p.data=torch.cat((p.detach(),a),dim=0)
    return count
- assert 0<=generation<=3
+ assert 0<=generation<=11
  # Distinct experimental families; static geometry never optimized jointly
  # with a mistaken car depth. Learning rates and loss balance change by round.
  families=["camera_bundle_refine","vehicle_pose_refine","static_geometry_refine","joint_photometric_structure"]
- family=families[generation]
+ performance=np.zeros((4,2),dtype=np.float64)
+ if resume is not None and "method_performance" in prev:performance=prev["method_performance"].copy()
+ method=generation if generation<4 else int(np.argmax(performance[:,1]))
+ family=families[method]
  best=audit();initial=best;winner=snap();history=[];steps=0;stop="NEXT_METHOD"
+ def meets(a,threshold):
+  return all(r[k]>=threshold for r in a["rows"]+[a["validation"]] for k in ("full","static","vehicle","hud"))
  for round_id in range(1,5):
-  if best["means"]["full"]>=.85 and min(r["full"] for r in best["rows"])>=.8:
+  if meets(best,.90):
    stop="DIAGNOSTIC_TARGET_REACHED";break
   restore(winner)
   for v in allp:v.requires_grad_(False)
   grown={"static":0,"vehicle":0}
-  if generation==2 and round_id in (2,3):grown["static"]=grow("static")
-  if generation==3 and round_id in (2,3):
+  if method==2 and round_id in (2,3):grown["static"]=grow("static")
+  if method==3 and round_id in (2,3):
    grown["vehicle"]=grow("vehicle");grown["static"]=grow("static")
   sm0=sm.detach().clone();cm0=cm.detach().clone()
   factor=[1.,.3,.1,.03][round_id-1]
-  if generation==0:groups=[{"params":[cam],"lr":.0005*factor}]
-  elif generation==1:groups=[{"params":[veh],"lr":.001*factor},{"params":[cc,co],"lr":.002*factor}]
-  elif generation==2:groups=[{"params":[sm],"lr":.00015*factor},{"params":[sq,sl,so],"lr":.001*factor},{"params":[sc],"lr":.003*factor}]
+  if method==0:groups=[{"params":[cam],"lr":.0005*factor}]
+  elif method==1:groups=[{"params":[veh],"lr":.001*factor},{"params":[cc,co],"lr":.002*factor}]
+  elif method==2:groups=[{"params":[sm],"lr":.00015*factor},{"params":[sq,sl,so],"lr":.001*factor},{"params":[sc],"lr":.003*factor}]
   else:groups=[{"params":[cam,veh],"lr":.0002*factor},{"params":[sm,cm],"lr":.0001*factor},{"params":[sq,sl,so,cq,cl,co,sc,cc],"lr":.001*factor}]
   for g in groups:
    for v in g["params"]:v.requires_grad_(True)
@@ -192,12 +197,12 @@ def run(original,priors,field,poses,generation=0,resume=None):
   for k in range(180):
    i=train[(round_id*180+k)%len(train)];opt.zero_grad()
    g=staticmask[i];c=carmask[i]
-   if generation in (0,2,3):
+   if method in (0,2,3):
     pred,alpha,_=render(i,onlystatic=True);rgb=pred[0]
     static_loss=((rgb-target[i]).abs()*g).sum()/(g.sum()*3).clamp_min(1)
     static_loss=static_loss+.25*structure(rgb,target[i],g)
    else:static_loss=T(0.)
-   if generation in (1,3):
+   if method in (1,3):
     pred,alpha,_=render(i,onlycar=True);rgb=pred[0]
     photo=(rgb-target[i]*c).abs().sum()/(c.sum()*3).clamp_min(1)
     shape=(alpha[0,:,:,0]-c[:,:,0]).abs().sum()/c.sum().clamp_min(1)
@@ -221,15 +226,20 @@ def run(original,priors,field,poses,generation=0,resume=None):
   if accepted:best=cur;winner=snap()
   else:restore(winner)
   row["best_full"]=best["means"]["full"];history.append(row);print("AUTONOMOUS_ROUND "+json.dumps(row),flush=True)
- if best["means"]["full"]>=.85 and min(r["full"] for r in best["rows"])>=.8:stop="DIAGNOSTIC_TARGET_REACHED"
- elif generation==3:stop="METHODS_EXHAUSTED"
+ gain=best["means"]["full"]-initial["means"]["full"]
+ seconds=max(sum(r["seconds"] for r in history),.001)
+ performance[method,0]+=1
+ performance[method,1]=gain*60/seconds if gain>=.0005 else 0
+ if meets(best,.90):stop="DIAGNOSTIC_TARGET_REACHED"
+ elif generation==11:stop="BOUNDED_BUDGET_EXHAUSTED"
+ elif generation>=3 and not np.any(performance[:,1]>0):stop="METHODS_EXHAUSTED"
  round_id=len(history)
  restore(winner)
- result={"scope":"actual CUDA static and canonical dynamic vehicle Gaussian fields with independent vector HUD; 24 sampled frames, 17 repeatedly audited development views, no native or unseen gameplay certification","initial":initial,"best":best,"history":history,"generation":generation,"family":family,"rounds":round_id,"steps":steps,"vehicle_gaussians":len(cm),"static_gaussians":len(sm),"elapsed_s":time.monotonic()-start,"gpu":torch.cuda.get_device_name(0),"stop_reason":stop,"diagnostic_goal_reached":stop=="DIAGNOSTIC_TARGET_REACHED","native_goal_reached":False,"production_promoted":False,"reference_v6_full":0.6292889140559499,"beats_v6_mean":best["means"]["full"]>0.6292889140559499}
+ result={"scope":"actual CUDA static and canonical dynamic vehicle Gaussian fields with independent vector HUD; 24 sampled frames, 17 repeatedly audited development views, no native or unseen gameplay certification","initial":initial,"best":best,"history":history,"generation":generation,"family":family,"rounds":round_id,"steps":steps,"vehicle_gaussians":len(cm),"static_gaussians":len(sm),"elapsed_s":time.monotonic()-start,"gpu":torch.cuda.get_device_name(0),"stop_reason":stop,"diagnostic_goal_reached":stop=="DIAGNOSTIC_TARGET_REACHED","diagnostic_085":meets(best,.85),"delta_full":gain,"delta_full_per_minute":gain*60/seconds,"method_performance":performance.tolist(),"native_goal_reached":False,"production_promoted":False,"reference_v6_full":0.6292889140559499,"beats_v6_mean":best["means"]["full"]>0.6292889140559499}
  out=io.BytesIO()
  with zipfile.ZipFile(out,"w",compression=zipfile.ZIP_DEFLATED) as z:
   for i in range(N):
    ok,png=cv2.imencode(".png",cv2.cvtColor(candidate(i),cv2.COLOR_RGB2BGR));assert ok;z.writestr(f"render-{i:02}.png",png.tobytes())
-  arr=io.BytesIO();np.savez_compressed(arr,**{name:v.detach().cpu().numpy() for name,v in zip(names,allp)},K=K,E=E,poses=poses)
+  arr=io.BytesIO();np.savez_compressed(arr,**{name:v.detach().cpu().numpy() for name,v in zip(names,allp)},K=K,E=E,poses=poses,method_performance=performance)
   z.writestr("checkpoint.npz",arr.getvalue());z.writestr("report.json",json.dumps(result,indent=2))
  return result,out.getvalue()
