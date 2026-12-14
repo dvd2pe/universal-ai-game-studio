@@ -1,0 +1,67 @@
+name: Modal V5 COLMAP Caspar GPU qualification
+on:
+  push:
+    branches: [qa/modal-auth-preflight-20261214]
+    paths: ['.github/workflows/modal-v5-caspar.yml']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: qa/entity-qa
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify credit guard
+        run: |
+          pip install modal==1.7.0
+          modal billing summary --for "this month" --json > "$RUNNER_TEMP/modal-billing.json"
+          python - <<'PY'
+          import json,decimal,os
+          d=json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"modal-billing.json")))
+          assert 0<=decimal.Decimal(d["metered_cost"])<25 and decimal.Decimal(d["billed_cost"])==0
+          print("CREDIT_HEADROOM_PASS")
+          PY
+      - name: Actual Caspar GPU bundle adjustment
+        run: |
+          cat > caspar_app.py <<'PY'
+          import modal,json
+          app=modal.App("game-factory-v5-caspar-qualification")
+          image=(modal.Image.from_registry("nvidia/cuda:12.8.1-runtime-ubuntu22.04",add_python="3.11")
+           .apt_install("curl","unzip","libgl1","libgomp1","libglib2.0-0","libx11-6")
+           .run_commands("mkdir -p /opt/colmap /tmp/caspar && cd /tmp/caspar && curl -fsSL --retry 2 --max-time 240 https://github.com/lyehe/build_gpu_colmap/releases/download/v4.2.1/SHA256SUMS.txt -o SHA256SUMS.txt && curl -fsSL --retry 2 --max-time 300 https://github.com/lyehe/build_gpu_colmap/releases/download/v4.2.1/COLMAP-4.2.1-ubuntu-22.04-CUDA-Caspar.zip -o COLMAP-4.2.1-ubuntu-22.04-CUDA-Caspar.zip && grep 'COLMAP-4.2.1-ubuntu-22.04-CUDA-Caspar.zip$' SHA256SUMS.txt | sha256sum -c && unzip -q COLMAP-4.2.1-ubuntu-22.04-CUDA-Caspar.zip -d /opt/colmap && rm -rf /tmp/caspar",
+                         "curl -fsSL --retry 2 --max-time 60 https://raw.githubusercontent.com/lyehe/build_gpu_colmap/v4.2.1/scripts/validate_caspar_sample.py -o /root/validate_caspar_sample.py"))
+          @app.function(image=image,gpu="L4",cpu=4,memory=8192,timeout=180,startup_timeout=600,max_containers=1,scaledown_window=2,retries=0)
+          def qualify():
+           import subprocess,os,re,time
+           from pathlib import Path
+           p=next(x for x in Path("/opt/colmap").rglob("colmap") if x.is_file())
+           print("CASPAR_EXECUTABLE",str(p),flush=True)
+           env=os.environ.copy();libs=list({str(x.parent) for x in Path("/opt/colmap").rglob("*.so*") if x.is_file()})
+           env["LD_LIBRARY_PATH"]=":".join(libs+[env.get("LD_LIBRARY_PATH","")])
+           start=time.monotonic()
+           r=subprocess.run(["python","/root/validate_caspar_sample.py","--colmap",str(p),"--images","12","--points","500","--solver-iter-max","40"],env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=100)
+           print(r.stdout,flush=True)
+           assert r.returncode==0
+           m=re.search(r"Caspar sample validation passed: ([0-9.]+)px -> ([0-9.]+)px",r.stdout);assert m
+           return {"scope":"actual CUDA Caspar solver qualification on deterministic 6000 observations; third-party packaged COLMAP 4.2.1; no original gameplay calibration","input_error_px":float(m[1]),"output_error_px":float(m[2]),"seconds":time.monotonic()-start,"images":12,"points":500,"backend":"CASPAR"}
+          @app.local_entrypoint()
+          def main():print("CASPAR_V5_RECEIPT "+json.dumps(qualify.remote()),flush=True)
+          PY
+          timeout 1000s modal run caspar_app.py
+      - name: Verify zero billed cost
+        if: always()
+        run: |
+          modal billing summary --for "this month" --json > "$RUNNER_TEMP/modal-post.json"
+          python - <<'PY'
+          import json,decimal,os
+          assert decimal.Decimal(json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"modal-post.json")))["billed_cost"])==0
+          print("ZERO_BILLED_COST_POSTCHECK")
+          PY
