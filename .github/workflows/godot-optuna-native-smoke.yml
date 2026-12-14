@@ -1,0 +1,134 @@
+name: Godot native Optuna visual optimization
+on:
+  push:
+    branches: [qa/godot-public-dependency-smoke]
+    paths: [.github/workflows/godot-optuna-native-smoke.yml]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  optimize:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      LIBGL_ALWAYS_SOFTWARE: "1"
+    steps:
+      - name: Native render search with independent held-out camera
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fLsS --retry 2 --max-time 120 https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip -o godot.zip
+          echo "02ec53d1cc7dbb9cc6355393c61b9ab43d1244751a124f10248a4802830788cd  godot.zip" | sha256sum -c
+          unzip -q godot.zip
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb xauth libgl1-mesa-dri
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install numpy==2.2.6 pillow==11.3.0 scikit-image==0.25.2 optuna==4.5.0
+          mkdir -p smoke
+          cat > smoke/project.godot <<'EOF'
+          config_version=5
+          [application]
+          config/name="PublicGodotOptuna"
+          [display]
+          window/size/viewport_width=320
+          window/size/viewport_height=240
+          [rendering]
+          renderer/rendering_method="gl_compatibility"
+          EOF
+          cat > smoke/smoke.gd <<'GD'
+          extends SceneTree
+          
+          func _initialize():
+              call_deferred("_test")
+          
+          func _test():
+              var args = OS.get_cmdline_user_args()
+              var path = args[0]
+              var specs = JSON.parse_string(FileAccess.get_file_as_string(path))
+              root.size = Vector2i(320,240)
+              var scene = Node3D.new()
+              root.add_child(scene)
+              var camera = Camera3D.new()
+              scene.add_child(camera)
+              camera.current = true
+              var cube = MeshInstance3D.new()
+              cube.mesh = BoxMesh.new()
+              scene.add_child(cube)
+              var mat = StandardMaterial3D.new()
+              mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+              cube.material_override = mat
+              for spec in specs:
+                  cube.position.x = float(spec["x"])
+                  mat.albedo_color = Color(float(spec["r"]),0.2,0.1)
+                  for view in range(2):
+                      camera.position = Vector3(0.7*view,0.5,4)
+                      camera.look_at(Vector3.ZERO)
+                      await process_frame
+                      await RenderingServer.frame_post_draw
+                      var im = root.get_texture().get_image()
+                      if im == null or im.is_empty() or im.get_size() != Vector2i(320,240):
+                          quit(1)
+                          return
+                      if im.save_png(args[1].path_join("%s-%s.png" % [spec["id"],view])) != OK:
+                          quit(2)
+                          return
+              quit(0)
+          GD
+          cat > optimize.py <<'PY'
+          import os, json, pathlib, hashlib, subprocess, time
+          import numpy as np
+          from PIL import Image
+          from skimage.metrics import structural_similarity
+          import optuna
+          
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])
+          out=p/"renders";out.mkdir()
+          def render(specs):
+              cfg=p/"trials.json";cfg.write_text(json.dumps(specs))
+              start=time.monotonic()
+              subprocess.run(["timeout","90s","xvfb-run","-a",str(p/"Godot_v4.5.1-stable_linux.x86_64"),"--path",str(p/"smoke"),"--rendering-method","gl_compatibility","--audio-driver","Dummy","--script","res://smoke.gd","--",str(cfg),str(out)],check=True)
+              return time.monotonic()-start
+          def pixels(i,v):
+              f=out/f"{i}-{v}.png"
+              a=np.asarray(Image.open(f).convert("RGB"))
+              assert a.shape==(240,320,3) and np.any(np.ptp(a,axis=(0,1)))
+              return a
+          def score(i,v):
+              s,m=structural_similarity(pixels("target",v),pixels(i,v),data_range=255,channel_axis=2,full=True)
+              m=m.mean(axis=2)
+              return float(s),np.array([m[y:y+40,x:x+40].mean() for y in range(0,240,40) for x in range(0,320,40)])
+          render([{"id":"target","x":0.4,"r":0.8},{"id":"baseline","x":-0.4,"r":0.4}])
+          study=optuna.create_study(direction="maximize",sampler=optuna.samplers.GridSampler({"x":[-.4,0.,.4],"r":[.4,.6,.8]},seed=42))
+          # Each trial is decided by real pixels from the native engine, not a surrogate.
+          baseline=[score("baseline",v) for v in range(2)]
+          trials=[]
+          seen=set()
+          for k in range(9):
+              t=study.ask()
+              x=t.suggest_categorical("x",[-.4,0.,.4]);r=t.suggest_categorical("r",[.4,.6,.8])
+              assert (x,r) not in seen;seen.add((x,r))
+              ident=f"trial{k}"
+              elapsed=render([{"id":ident,"x":x,"r":r}])
+              train,regions=score(ident,0)
+              # GridSampler's final stop() can raise in ask/tell outside optimize.
+              try: study.tell(t,train)
+              except RuntimeError as e:
+                  if "Study.stop" not in str(e): raise
+              trials.append({"id":ident,"number":t.number,"x":x,"r":r,"train_ssim":train,"render_elapsed_s":elapsed})
+          winner=max(trials,key=lambda t:t["train_ssim"])
+          test=[score(winner["id"],v) for v in range(2)]
+          regressions=sum(int(np.sum(b[1]>a[1]+1e-6)) for a,b in zip(test,baseline))
+          assert len(seen)==9 and len(study.trials)==9
+          assert test[0][0]>.9999 and test[1][0]>.9999 and test[1][0]>baseline[1][0] and regressions==0
+          result={"scope":"synthetic native parameter recovery; heldout camera excluded from search","trials":trials,"baseline_ssim":[b[0] for b in baseline],"winner":winner,"winner_ssim":[a[0] for a in test],"regions":sum(len(a[1]) for a in test),"regressions":regressions,"target_sha256":[hashlib.sha256((out/f"target-{v}.png").read_bytes()).hexdigest() for v in range(2)]}
+          print("OPTUNA_NATIVE_RECEIPT "+json.dumps(result),flush=True)
+          (out/"receipt.json").write_text(json.dumps(result,indent=2))
+          PY
+          "$RUNNER_TEMP/venv/bin/python" optimize.py
+      - name: Preserve synthetic comparison evidence
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: godot-optuna-native-synthetic
+          path: ${{ runner.temp }}/renders/
+          retention-days: 1
