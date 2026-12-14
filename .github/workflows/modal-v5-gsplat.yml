@@ -21,7 +21,7 @@ jobs:
           python-version: '3.11'
       - name: Verify credit guard
         run: |
-          pip install modal==1.7.0
+          pip install 'modal>=1.6,<1.7'
           modal billing summary --for "this month" --json > "$RUNNER_TEMP/modal-billing.json"
           python - <<'PY'
           import json,decimal,os
@@ -55,3 +55,5 @@ jobs:
           assert decimal.Decimal(json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"modal-post.json")))["billed_cost"])==0
           print("ZERO_BILLED_COST_POSTCHECK")
           PY
+
+# Retry with Python-3.10-compatible Modal SDK for official gsplat wheel.
