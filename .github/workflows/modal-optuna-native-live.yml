@@ -100,7 +100,7 @@ jobs:
             (private/(name+".zip")).write_bytes(data)
            print("PRIVATE_SOURCES_HASH_VERIFIED")
           except Exception as e:
-           raise SystemExit("PRIVATE_HANDOFF_REJECTED_"+type(e).__name__)
+           raise SystemExit("PRIVATE_HANDOFF_REJECTED_"+type(e).__name__+("_"+str(e.code) if isinstance(e,urllib.error.HTTPError) else ""))
           finally:
            (p/"handoff-private.pem").unlink(missing_ok=True)
           PY
@@ -186,3 +186,5 @@ jobs:
           PY
 
 # Retry with authenticated handoff and coordinate warm-start; 2026-12-14 V4.
+
+# V4 retry: report HTTP status without disclosing source URL; fresh one-time key.
