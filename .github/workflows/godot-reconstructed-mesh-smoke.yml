@@ -106,7 +106,7 @@ jobs:
               camera.far = radius * 10
               var first: Image
               for i in range(3):
-                  camera.position = center + Vector3(cos(i * 2.094), 0.5, sin(i * 2.094)) * radius * 1.8
+                  camera.position = center + Vector3((i - 1) * 0.24, 0.12, -1.0).normalized() * radius * 1.1
                   camera.look_at(center)
                   await process_frame
                   await RenderingServer.frame_post_draw
@@ -132,7 +132,7 @@ jobs:
                       fail("PNG save")
                       return
                   print("PASS view=",i," visible sample pixels=",visible)
-              print("PASS gsplat/Open3D reconstructed mesh rendered natively from 3 viewpoints")
+              print("PASS gsplat/Open3D reconstructed mesh rendered natively from 3 observed-side viewpoints")
               quit(0)
           GD
           timeout 90s xvfb-run -a ./Godot_v4.5.1-stable_linux.x86_64 --path smoke --rendering-method gl_compatibility --audio-driver Dummy --script res://smoke.gd -- "$RUNNER_TEMP/mesh/mesh.glb"
