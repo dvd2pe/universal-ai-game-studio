@@ -1,0 +1,76 @@
+name: Ciclo verde - dynamic depth tracking successor
+on:
+  push:
+    branches: [qa/stack-all-green]
+    paths: ['.github/workflows/stack-dynamic-tracking.yml']
+  workflow_dispatch:
+    inputs:
+      parent_run:
+        type: string
+        required: true
+      checkpoint:
+        type: string
+        required: true
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: stack-dynamic-tracking
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.ref == 'refs/heads/qa/stack-all-green'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      PARENT: ${{ inputs.parent_run || '0' }}
+      EXPECTED: ${{ inputs.checkpoint || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy==1.26.4 scipy==1.15.3
+      - name: Evaluate alternative motion methods
+        if: env.PARENT == '0'
+        run: python qa/stack/rgbd_track.py build "$RUNNER_TEMP/tracking"
+      - uses: actions/upload-artifact@v4
+        if: env.PARENT == '0'
+        with:
+          name: tracking-checkpoint
+          path: ${{ runner.temp }}/tracking/tracking-checkpoint.json
+          retention-days: 1
+      - name: Dispatch audit without manual prompt
+        if: env.PARENT == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          hash=$(sha256sum "$RUNNER_TEMP/tracking/tracking-checkpoint.json" | cut -d' ' -f1)
+          gh workflow run stack-dynamic-tracking.yml -R "$GITHUB_REPOSITORY" --ref qa/stack-all-green -f parent_run="$GITHUB_RUN_ID" -f checkpoint="$hash"
+          echo "AUTONOMOUS_SUCCESSOR_DISPATCHED"
+      - name: Restore exact checkpoint
+        if: env.PARENT != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$PARENT" =~ ^[0-9]+$ ]]
+          [[ "$EXPECTED" =~ ^[a-f0-9]{64}$ ]]
+          gh run download "$PARENT" -R "$GITHUB_REPOSITORY" -n tracking-checkpoint -D "$RUNNER_TEMP/tracking"
+          echo "$EXPECTED  $RUNNER_TEMP/tracking/tracking-checkpoint.json" | sha256sum -c
+          echo "DURABLE_PARENT_CHECKPOINT_VERIFIED"
+      - name: Independently score unseen motion
+        if: env.PARENT != '0'
+        run: python qa/stack/rgbd_track.py audit "$RUNNER_TEMP/tracking"
+      - uses: actions/upload-artifact@v4
+        if: always() && env.PARENT != '0'
+        with:
+          name: tracking-audit
+          path: ${{ runner.temp }}/tracking/tracking-audit.json
+          retention-days: 1
+          if-no-files-found: warn
