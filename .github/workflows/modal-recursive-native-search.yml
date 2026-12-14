@@ -133,18 +133,22 @@ jobs:
           @app.function(image=image,gpu="L4",cpu=4,memory=8192,timeout=300,startup_timeout=180,max_containers=2,scaledown_window=2,retries=0)
           def search(bundle,ref,seed):
            from recursive_native_search import run
-           return run(bundle,ref,seed,180)
+           try:return run(bundle,ref,seed,180)
+           except Exception as e:return {"seed":seed,"error":type(e).__name__+": "+str(e)[:250]},b""
           @app.local_entrypoint()
           def main():
            p=Path(os.environ["RUNNER_TEMP"]);bundle=(p/"bundle.tar.gz").read_bytes();ref=(p/"private-input/candidate.zip").read_bytes()
            rows=list(search.starmap([(bundle,ref,37),(bundle,ref,73)]))
-           results=[r for r,z in rows]
+           results=[r for r,z in rows if "best" in r]
+           print("WORKER_ERRORS "+json.dumps([r for r,z in rows if "error" in r]),flush=True)
+           assert results,"No completed worker"
            rank=lambda x:(x["red"],x["yellow"],-x["minimum"],-x["p05"],-x["strict"],-x["mean"])
            winner=min(results,key=lambda r:rank(r["best"]))
-           summary=dict(scope="bounded two-worker recursive diagnostic search; no gameplay promotion",workers=len(rows),cycles=sum(r["cycles"] for r in results),renderings=sum(r["renderings"] for r in results),winner=winner["best"],baseline=winner["baseline"],guarded_candidates=[r["safe"] for r in results if r["safe"]],stableBaselinePromoted=False,goal_reached=False)
+           summary=dict(scope="bounded two-worker recursive diagnostic search; no gameplay promotion",workers=len(results),worker_errors=[r for r,z in rows if "error" in r],cycles=sum(r["cycles"] for r in results),renderings=sum(r["renderings"] for r in results),winner=winner["best"],baseline=winner["baseline"],guarded_candidates=[r["safe"] for r in results if r["safe"]],stableBaselinePromoted=False,goal_reached=False)
            with zipfile.ZipFile(p/"search-result.zip","w",compression=zipfile.ZIP_DEFLATED) as z:
             z.writestr("summary.json",json.dumps(summary,indent=2))
-            for r,b in rows:z.writestr("worker-"+str(r["seed"])+".zip",b)
+            for r,b in rows:
+             if b:z.writestr("worker-"+str(r["seed"])+".zip",b)
            print("RECURSIVE_SEARCH_RESULT "+json.dumps(summary),flush=True)
           PY
           timeout 540s modal run search_app.py
