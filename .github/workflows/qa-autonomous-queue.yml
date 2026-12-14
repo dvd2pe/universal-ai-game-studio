@@ -1,8 +1,5 @@
-name: QA actual autonomous CUDA continuation
+name: QA geometry-first adaptive CUDA continuation
 on:
-  push:
-    branches: [qa/autonomous-queue-085]
-    paths: ['.github/workflows/qa-autonomous-queue.yml']
   workflow_dispatch:
     inputs:
       generation:
@@ -15,11 +12,11 @@ permissions:
   contents: read
   actions: write
 concurrency:
-  group: gta-qa-continuation-20261214
+  group: gta-qa-geometry-adaptive-20261214
   cancel-in-progress: false
 jobs:
   qualify:
-    if: github.ref == 'refs/heads/qa/autonomous-queue-085'
+    if: github.ref == 'refs/heads/qa/geometry-first-adaptive-085'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
@@ -35,6 +32,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Compile selected geometry worker before requesting GPU
+        run: python -m py_compile qa/entity-qa/gsplat_geometry_first_experimental.py qa/entity-qa/autonomous_vector_hud.py
       - name: Validate credit headroom without exposing billing figures
         run: |
           set -e
@@ -79,7 +78,7 @@ jobs:
           from cryptography.hazmat.primitives.asymmetric import padding
           from cryptography.hazmat.primitives.ciphers.aead import AESGCM
           p=pathlib.Path(os.environ["RUNNER_TEMP"]); rid=os.environ["GITHUB_RUN_ID"]
-          url="https://api.github.com/repos/"+os.environ["GITHUB_REPOSITORY"]+"/contents/qa/modal-handoff/"+rid+".json?ref="+urllib.parse.quote("qa/autonomous-queue-085",safe="")
+          url="https://api.github.com/repos/"+os.environ["GITHUB_REPOSITORY"]+"/contents/qa/modal-handoff/"+rid+".json?ref="+urllib.parse.quote("qa/geometry-first-adaptive-085",safe="")
           headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"private-qa-handoff"}
           deadline=time.monotonic()+600
           env=None
@@ -163,8 +162,8 @@ jobs:
           cat > render_app.py <<'PY'
           import modal,json,os,io,zipfile,hashlib
           from pathlib import Path
-          app=modal.App("gta-qa-autonomous-continuation")
-          vol=modal.Volume.from_name("gta-qa-continuation-49397558842",create_if_missing=True)
+          app=modal.App("gta-qa-geometry-adaptive")
+          vol=modal.Volume.from_name("gta-qa-geometry-adaptive-20261214",create_if_missing=True)
           image=(modal.Image.from_registry("nvidia/cuda:12.4.1-devel-ubuntu22.04",add_python="3.11")
            .apt_install("build-essential","ninja-build")
            .pip_install("torch==2.4.1",index_url="https://download.pytorch.org/whl/cu124")
@@ -175,10 +174,10 @@ jobs:
            .pip_install("scipy==1.15.3","scikit-image==0.25.2","opencv-python-headless==4.11.0.86")
            .apt_install("fonts-dejavu-core")
            .add_local_file("qa/entity-qa/autonomous_vector_hud.py","/root/autonomous_vector_hud.py")
-           .add_local_file("qa/entity-qa/gsplat_queue_worker.py","/root/gsplat_queue_worker.py"))
+           .add_local_file("qa/entity-qa/gsplat_geometry_first_experimental.py","/root/gsplat_geometry_first_experimental.py"))
           @app.function(image=image,gpu="L4",cpu=4,memory=8192,timeout=240,startup_timeout=600,max_containers=1,scaledown_window=2,retries=0,volumes={"/qa-state":vol})
           def render(generation,parent,run_id,code_digest):
-           from gsplat_queue_worker import run
+           from gsplat_geometry_first_experimental import run
            p=Path("/qa-state")
            vol.reload()
            state=p/"state.json"
@@ -208,7 +207,7 @@ jobs:
              for n in ("original.zip","priors.npz","field.npz","poses.json"):
               batch.put_file(p/"private-input"/n,"/"+n)
              batch.put_file(p/"result-public.pem","/result-public.pem")
-           code=hashlib.sha256(Path("qa/entity-qa/gsplat_queue_worker.py").read_bytes()+Path("qa/entity-qa/autonomous_vector_hud.py").read_bytes()).hexdigest()
+           code=hashlib.sha256(Path("qa/entity-qa/gsplat_geometry_first_experimental.py").read_bytes()+Path("qa/entity-qa/autonomous_vector_hud.py").read_bytes()).hexdigest()
            r,b,key=render.remote(g,parent,rid,code)
            print("AUTONOMOUS_QUEUE_RECEIPT "+json.dumps(r),flush=True)
            (p/"component-result.zip").write_bytes(b);(p/"result-public.pem").write_bytes(key)
@@ -264,12 +263,12 @@ jobs:
           )
           if [ "$decision" = NEXT_METHOD ]; then
             test "$GENERATION" -lt 3
-            gh workflow run qa-autonomous-queue.yml --repo "$GITHUB_REPOSITORY" --ref qa/autonomous-queue-085 -f generation="$((GENERATION+1))" -f parent_run="$GITHUB_RUN_ID"
+            gh workflow run qa-autonomous-queue.yml --repo "$GITHUB_REPOSITORY" --ref qa/geometry-first-adaptive-085 -f generation="$((GENERATION+1))" -f parent_run="$GITHUB_RUN_ID"
             echo "AUTONOMOUS_SUCCESSOR_DISPATCHED"
           else
             python - <<'PY'
           import modal
-          v=modal.Volume.from_name("gta-qa-continuation-49397558842",create_if_missing=False)
+          v=modal.Volume.from_name("gta-qa-geometry-adaptive-20261214",create_if_missing=False)
           for n in ("original.zip","priors.npz","field.npz","poses.json","result-public.pem","checkpoint.npz","state.json"):
            v.remove_file("/"+n)
           print("TASK_PRIVATE_VOLUME_FILES_REMOVED")
