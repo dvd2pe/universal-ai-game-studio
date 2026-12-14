@@ -1,0 +1,186 @@
+name: Godot Web NVIDIA GPU alternative
+on:
+  push:
+    branches: [qa/godot-public-dependency-smoke]
+    paths: [.github/workflows/godot-web-gpu-smoke.yml]
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: godot-native-gpu-qualification
+  cancel-in-progress: false
+jobs:
+  webgpu:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - name: Export a synthetic Godot game to Web on free standard CPU runner
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fLsS --retry 2 --max-time 120 https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip -o godot.zip
+          echo "02ec53d1cc7dbb9cc6355393c61b9ab43d1244751a124f10248a4802830788cd  godot.zip" | sha256sum -c
+          unzip -q godot.zip
+          curl -fLsS --retry 2 --max-time 240 https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_export_templates.tpz -o templates.tpz
+          echo "1998af37f1387684e2c211cdb483daf492fc64dc6b12096bddcdca25b6910c86  templates.tpz" | sha256sum -c
+          mkdir -p "$HOME/.local/share/godot/export_templates/4.5.1.stable" game web
+          unzip -j templates.tpz templates/web_release.zip -d "$HOME/.local/share/godot/export_templates/4.5.1.stable"
+          rm templates.tpz
+          cat > game/project.godot <<'EOF'
+          config_version=5
+          [application]
+          config/name="PublicGodotWebGPU"
+          run/main_scene="res://main.tscn"
+          [display]
+          window/size/viewport_width=320
+          window/size/viewport_height=240
+          [rendering]
+          renderer/rendering_method="gl_compatibility"
+          EOF
+          cat > game/main.tscn <<'EOF'
+          [gd_scene load_steps=2 format=3]
+          [ext_resource type="Script" path="res://main.gd" id="1"]
+          [node name="Game" type="Node3D"]
+          script = ExtResource("1")
+          EOF
+          cat > game/main.gd <<'GD'
+          extends Node3D
+          var cube: MeshInstance3D
+          var moved := false
+          func _ready():
+              var camera = Camera3D.new()
+              add_child(camera)
+              camera.position = Vector3(0,0,4)
+              camera.current = true
+              cube = MeshInstance3D.new()
+              cube.mesh = BoxMesh.new()
+              var mat = StandardMaterial3D.new()
+              mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+              mat.albedo_color = Color.RED
+              cube.material_override = mat
+              add_child(cube)
+              await get_tree().process_frame
+              await RenderingServer.frame_post_draw
+              if OS.has_feature("web"):
+                  JavaScriptBridge.eval("window.godotPhase=1")
+          func _process(_delta):
+              if cube != null and not moved and Input.is_physical_key_pressed(KEY_D):
+                  moved = true
+                  cube.position.x = 1.4
+                  await get_tree().process_frame
+                  await RenderingServer.frame_post_draw
+                  JavaScriptBridge.eval("window.godotPhase=2")
+          GD
+          cat > game/export_presets.cfg <<'EOF'
+          [preset.0]
+          name="Web"
+          platform="Web"
+          runnable=true
+          export_filter="all_resources"
+          include_filter=""
+          exclude_filter=""
+          export_path="../web/index.html"
+          [preset.0.options]
+          variant/extensions_support=false
+          variant/thread_support=false
+          html/canvas_resize_policy=2
+          progressive_web_app/enabled=false
+          EOF
+          ./Godot_v4.5.1-stable_linux.x86_64 --headless --path game --editor --import
+          ./Godot_v4.5.1-stable_linux.x86_64 --headless --path game --export-release Web "$RUNNER_TEMP/web/index.html"
+          test -s web/index.wasm
+          (cd web && zip -q "$RUNNER_TEMP/web.zip" *)
+      - name: Verify remaining credits before bounded GPU call
+        run: |
+          set -euo pipefail
+          test -n "$MODAL_TOKEN_ID" && test -n "$MODAL_TOKEN_SECRET"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install modal==1.7.0
+          "$RUNNER_TEMP/venv/bin/modal" billing summary --for "this month" --json > "$RUNNER_TEMP/modal-billing.json"
+          python3 - <<'PY'
+          import json,decimal,os
+          d=json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"modal-billing.json")))
+          assert 0<=decimal.Decimal(d["metered_cost"])<20 and decimal.Decimal(d["billed_cost"])==0, "FREE_CREDIT_GUARD_BLOCKED"
+          print("CREDIT_HEADROOM_PASS")
+          PY
+      - name: Render actual Godot WebGL frames on NVIDIA via offscreen ANGLE
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          cat > gpu_web.py <<'PY'
+          import os, subprocess, json, pathlib, hashlib, io, zipfile, re
+          import modal
+          app=modal.App("video2videogame-godot-web-gpu-qualification")
+          image=(modal.Image.from_registry("nvidia/cuda:12.4.1-runtime-ubuntu22.04",add_python="3.11")
+          .apt_install("ffmpeg","libvulkan1","vulkan-tools","libegl1","libgl1","libgbm1","fonts-dejavu-core")
+          .pip_install("playwright==1.51.0","Pillow==11.3.0")
+          .run_commands("python -m playwright install --with-deps chromium"))
+          @app.function(image=image,gpu="L4",cpu=2,memory=4096,timeout=100,startup_timeout=180,max_containers=1,scaledown_window=2,retries=0)
+          def qualify(bundle):
+              from playwright.sync_api import sync_playwright
+              from PIL import Image
+              p=pathlib.Path("/tmp/webgame");p.mkdir(exist_ok=True)
+              with zipfile.ZipFile(io.BytesIO(bundle)) as z:
+                  for i in z.infolist():
+                      assert not i.is_dir() and pathlib.PurePosixPath(i.filename).name==i.filename
+                      (p/i.filename).write_bytes(z.read(i))
+              server=subprocess.Popen(["python","-m","http.server","8765","--bind","127.0.0.1"],cwd=p,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              try:
+                  with sync_playwright() as pw:
+                      browser=pw.chromium.launch(headless=True,args=["--no-sandbox","--disable-dev-shm-usage","--enable-gpu","--disable-software-rasterizer","--use-gl=angle","--use-angle=vulkan","--enable-features=Vulkan","--disable-vulkan-surface"])
+                      page=browser.new_page(viewport={"width":320,"height":240},device_scale_factor=1)
+                      page.add_init_script("""window.gpuContexts=[];const get=HTMLCanvasElement.prototype.getContext;HTMLCanvasElement.prototype.getContext=function(t,...a){let c=get.call(this,t,...a);if(c&&/webgl/.test(t)){const e=c.getExtension('WEBGL_debug_renderer_info');window.gpuContexts.push({canvas:this,renderer:e?c.getParameter(e.UNMASKED_RENDERER_WEBGL):''});}return c;}""")
+                      page.on("pageerror",lambda e: print("PAGE_ERROR",e))
+                      page.goto("http://127.0.0.1:8765/index.html",wait_until="domcontentloaded")
+                      page.wait_for_function("window.godotPhase===1",timeout=35000)
+                      renderers=page.evaluate("window.gpuContexts.filter(x=>x.canvas===document.querySelector('canvas')).map(x=>x.renderer)")
+                      assert any("nvidia" in x.lower() and not any(y in x.lower() for y in ("swiftshader","llvmpipe","software")) for x in renderers),renderers
+                      canvas=page.locator("canvas").first
+                      a=canvas.screenshot()
+                      canvas.click(position={"x":160,"y":120})
+                      page.keyboard.down("d")
+                      page.wait_for_function("window.godotPhase===2",timeout=10000)
+                      page.keyboard.up("d")
+                      b=canvas.screenshot()
+                      aa=Image.open(io.BytesIO(a)).convert("RGB");bb=Image.open(io.BytesIO(b)).convert("RGB")
+                      assert aa.size==bb.size and min(aa.size)>=200
+                      center=(aa.width//2,aa.height//2)
+                      red=aa.getpixel(center);later=bb.getpixel(center)
+                      assert red[0]>150 and red[1]<80 and red[2]<80,(center,red)
+                      assert later[0]<150 or later[1]>80 or later[2]>80,later
+                      assert hashlib.sha256(a).digest()!=hashlib.sha256(b).digest()
+                      browser.close()
+                  return {"scope":"Godot WebGL2 Compatibility via Chromium ANGLE Vulkan, not native Forward+","renderers":renderers,"frames":2,"size":aa.size,"pixel_before":red,"pixel_after":later,"sha256":[hashlib.sha256(x).hexdigest() for x in (a,b)]},a,b
+              finally:
+                  server.terminate()
+          @app.local_entrypoint()
+          def main():
+              p=pathlib.Path(os.environ["RUNNER_TEMP"])
+              r,a,b=qualify.remote((p/"web.zip").read_bytes())
+              print("GODOT_WEB_GPU_RECEIPT "+json.dumps(r),flush=True)
+              (p/"gpu-evidence").mkdir(exist_ok=True)
+              for name,data in [("before.png",a),("after.png",b)]: (p/"gpu-evidence"/name).write_bytes(data)
+              (p/"gpu-evidence"/"receipt.json").write_text(json.dumps(r))
+          PY
+          timeout 360s "$RUNNER_TEMP/venv/bin/modal" run gpu_web.py
+      - name: Verify billed cost remains zero
+        if: always()
+        run: |
+          set -euo pipefail
+          if [[ -x "$RUNNER_TEMP/venv/bin/modal" ]]; then
+            "$RUNNER_TEMP/venv/bin/modal" billing summary --for "this month" --json > "$RUNNER_TEMP/modal-post.json"
+            python3 - <<'PY'
+          import json,decimal,os
+          assert decimal.Decimal(json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"modal-post.json")))["billed_cost"])==0
+          print("ZERO_BILLED_COST_POSTCHECK")
+          PY
+          fi
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: godot-web-nvidia-evidence
+          path: ${{ runner.temp }}/gpu-evidence/
+          retention-days: 1
