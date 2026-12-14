@@ -201,7 +201,7 @@ jobs:
           @app.local_entrypoint()
           def main():
            p=Path(os.environ["RUNNER_TEMP"]);g=int(os.environ["GENERATION"]);parent=int(os.environ["PARENT_RUN"]);rid=int(os.environ["GITHUB_RUN_ID"])
-           assert 0<=g<=3 and (parent==0 if g==0 else parent>0)
+           assert 0<=g<=11 and (parent==0 if g==0 else parent>0)
            if g==0:
             with vol.batch_upload(force=False) as batch:
              for n in ("original.zip","priors.npz","field.npz","poses.json"):
@@ -262,7 +262,7 @@ jobs:
           PY
           )
           if [ "$decision" = NEXT_METHOD ]; then
-            test "$GENERATION" -lt 3
+            test "$GENERATION" -lt 11
             gh workflow run qa-autonomous-queue.yml --repo "$GITHUB_REPOSITORY" --ref qa/geometry-first-adaptive-085 -f generation="$((GENERATION+1))" -f parent_run="$GITHUB_RUN_ID"
             echo "AUTONOMOUS_SUCCESSOR_DISPATCHED"
           else
@@ -274,4 +274,4 @@ jobs:
           print("TASK_PRIVATE_VOLUME_FILES_REMOVED")
           PY
           fi
-# Four distinct method families; no open-ended spend or native promotion.
+# Initial four families, then measured gain/minute selection; bounded at 12 generations. No native promotion.
