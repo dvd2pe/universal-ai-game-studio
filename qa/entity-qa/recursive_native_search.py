@@ -44,19 +44,19 @@ def run(bundle,reference,seed,seconds=180):
     canvas=page.locator("canvas");assert canvas.count()==1 and canvas.evaluate("e=>[e.width,e.height]")==[960,490]
     canvas.click(position={"x":480,"y":245})
     def command(key,ack):
-     n=len(log);page.keyboard.down(key);page.wait_for_timeout(85);page.keyboard.up(key)
-     for _ in range(50):
+     n=len(log);page.keyboard.down(key);page.wait_for_timeout(160);page.keyboard.up(key);page.wait_for_timeout(120)
+     for _ in range(80):
       if any(x.strip().endswith(ack) for x in log[n:]):return
-      page.wait_for_timeout(20)
+      page.wait_for_timeout(30)
      raise RuntimeError("Missing native acknowledgment "+ack)
     def apply(code):
      command("F9","QA_CLEAR");prefix=""
      for c in code:
       prefix+=c;command(c,"QA_DIGIT "+prefix)
      command("F8","QA_APPLIED "+code)
-    start=time.monotonic();code=base_code
+    start=time.monotonic();code=base_code;command_failures=0;consecutive_failures=0
     while time.monotonic()-start<seconds or not history:
-     if history:
+     if history or seen:
       a=list((best or baseline)["code"]);groups=[[0,1,2,3,4],[5,6,7],list(range(8))]
       pool=groups[(seed+len(history))%3] if plateau<5 else groups[2]
       for _ in range(1 if plateau<5 else 3):
@@ -66,10 +66,20 @@ def run(bundle,reference,seed,seconds=180):
        if len(seen)>=9**8:break
        code="".join(str(rng.randrange(9)) for _ in range(8))
        if code in seen:continue
-     seen.add(code);apply(code)
-     blobs=[]
-     for i in range(1,7):
-      command("F"+str(i),"QA_PHASE "+str(i));page.wait_for_timeout(100);blobs.append(canvas.screenshot())
+     seen.add(code);blobs=None
+     for attempt in range(3):
+      try:
+       apply(code);trial=[]
+       for i in range(1,7):
+        command("F"+str(i),"QA_PHASE "+str(i));page.wait_for_timeout(120);trial.append(canvas.screenshot())
+       blobs=trial;break
+      except RuntimeError as e:
+       command_failures+=1;print("NATIVE_COMMAND_RETRY",str(e),flush=True);page.wait_for_timeout(250)
+     if blobs is None:
+      consecutive_failures+=1
+      if consecutive_failures>=3:break
+      code=base_code;continue
+     consecutive_failures=0
      assert not errors and not any("ERROR:SCRIPT" in x for x in log),errors
      frames=np.stack([np.asarray(Image.open(io.BytesIO(v)).convert("RGB")) for v in blobs])
      f,t=gpu_scores(refs,frames,1,"float64");s=stats(f,t);s["code"]=code
@@ -86,7 +96,7 @@ def run(bundle,reference,seed,seconds=180):
     f,t=gpu_scores(refs,selected,1,"float64");cf,ct=cpu_scores(refs,selected);error=float(max(np.max(np.abs(f-cf)),np.max(np.abs(t-ct))));assert error<1e-8
     ctx.close();b.close()
   finally:server.shutdown();server.server_close()
-  result=dict(scope="six fixed poses, independent native renderer; not synchronized gameplay",seed=seed,renderer=renderer,baseline=baseline,best=best,safe=safe,cycles=len(history),renderings=len(history)*6,elapsed_s=time.monotonic()-start,cpu_gpu_error=error,stableBaselinePromoted=False,goal_reached=False,history=history)
+  result=dict(scope="six fixed poses, independent native renderer; not synchronized gameplay",seed=seed,renderer=renderer,baseline=baseline,best=best,safe=safe,cycles=len(history),renderings=len(history)*6,elapsed_s=time.monotonic()-start,cpu_gpu_error=error,command_failures=command_failures,stableBaselinePromoted=False,goal_reached=False,history=history)
   buf=io.BytesIO()
   with zipfile.ZipFile(buf,"w",compression=zipfile.ZIP_DEFLATED) as z:
    z.writestr("report.json",json.dumps(result,indent=2))
