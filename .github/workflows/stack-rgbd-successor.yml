@@ -1,0 +1,77 @@
+name: Ciclo verde - RGBD durable successor qualification
+on:
+  push:
+    branches: [qa/stack-all-green]
+    paths: ['.github/workflows/stack-rgbd-successor.yml']
+  workflow_dispatch:
+    inputs:
+      parent_run:
+        type: string
+        required: true
+      checkpoint:
+        type: string
+        required: true
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: stack-rgbd-successor
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.ref == 'refs/heads/qa/stack-all-green'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      PARENT: ${{ inputs.parent_run || '0' }}
+      EXPECTED: ${{ inputs.checkpoint || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install CPU-only dependencies
+        run: pip install numpy==1.26.4 open3d==0.19.0
+      - name: Compute alternative reconstruction candidates
+        if: env.PARENT == '0'
+        run: python qa/stack/rgbd_qualify.py build "$RUNNER_TEMP/rgbd"
+      - uses: actions/upload-artifact@v4
+        if: env.PARENT == '0'
+        with:
+          name: rgbd-checkpoint
+          path: ${{ runner.temp }}/rgbd/
+          retention-days: 1
+      - name: Automatic successor dispatch
+        if: env.PARENT == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          hash=$(sha256sum "$RUNNER_TEMP/rgbd/checkpoint.json" | cut -d' ' -f1)
+          gh workflow run stack-rgbd-successor.yml --repo "$GITHUB_REPOSITORY" --ref qa/stack-all-green -f parent_run="$GITHUB_RUN_ID" -f checkpoint="$hash"
+          echo "AUTONOMOUS_SUCCESSOR_DISPATCHED"
+      - name: Restore previous run checkpoint
+        if: env.PARENT != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$PARENT" =~ ^[0-9]+$ ]]
+          [[ "$EXPECTED" =~ ^[a-f0-9]{64}$ ]]
+          gh run download "$PARENT" -R "$GITHUB_REPOSITORY" -n rgbd-checkpoint -D "$RUNNER_TEMP/rgbd"
+          echo "$EXPECTED  $RUNNER_TEMP/rgbd/checkpoint.json" | sha256sum -c
+          echo "DURABLE_PARENT_CHECKPOINT_VERIFIED"
+      - name: Audit in independent successor
+        if: env.PARENT != '0'
+        run: python qa/stack/rgbd_qualify.py audit "$RUNNER_TEMP/rgbd"
+      - uses: actions/upload-artifact@v4
+        if: always() && env.PARENT != '0'
+        with:
+          name: rgbd-audit
+          path: ${{ runner.temp }}/rgbd/audit.json
+          retention-days: 1
+          if-no-files-found: warn
