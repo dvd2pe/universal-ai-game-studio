@@ -1,0 +1,25 @@
+name: Godot 4.5.1 reproducible engine qualification
+on:
+  push:
+    branches: [qa/godot-3d-parity]
+    paths: ['.github/workflows/godot-3d-parity.yml']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Acquire and verify official engine
+        run: |
+          mkdir -p "$RUNNER_TEMP/godot"
+          curl -fL --retry 4 --retry-all-errors --max-time 120 https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip -o "$RUNNER_TEMP/godot/godot.zip"
+          echo "02ec53d1cc7dbb9cc6355393c61b9ab43d1244751a124f10248a4802830788cd  $RUNNER_TEMP/godot/godot.zip" | sha256sum -c
+          unzip -q "$RUNNER_TEMP/godot/godot.zip" -d "$RUNNER_TEMP"
+          "$RUNNER_TEMP/Godot_v4.5.1-stable_linux.x86_64" --headless --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-godot-engine
+          path: ${{ runner.temp }}/godot/godot.zip
+          retention-days: 1
+          compression-level: 0
