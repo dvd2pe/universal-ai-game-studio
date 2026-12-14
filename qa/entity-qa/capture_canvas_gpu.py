@@ -64,33 +64,41 @@ def capture(out):
   canvas.screenshot(path=str(out/"after.png"));ctx.close();b.close()
  # Preserve source timestamps; hardware encode, no FPS filter.
  mp4=out/"reference.mp4"
- encode=["ffmpeg","-nostdin","-v","error","-y","-i",str(raw),"-an","-c:v","h264_nvenc","-preset","p4","-cq","18","-pix_fmt","yuv420p","-vsync","0","-movflags","+faststart",str(mp4)]
+ encode=["ffmpeg","-nostdin","-v","error","-y","-i",str(raw),"-an","-c:v","h264_nvenc","-preset","p4","-bf","0","-cq","18","-pix_fmt","yuv420p","-vsync","0","-enc_time_base","1:1000","-video_track_timescale","90000","-movflags","+faststart",str(mp4)]
  proc=subprocess.run(encode,capture_output=True,text=True)
  r["nvenc_pass"]=proc.returncode==0
  if proc.returncode:
   r["nvenc_error"]=proc.stderr[-500:]
-  subprocess.run(["ffmpeg","-nostdin","-v","error","-y","-i",str(raw),"-an","-c:v","libx264","-preset","veryfast","-crf","20","-pix_fmt","yuv420p","-vsync","0","-movflags","+faststart",str(mp4)],check=True)
+  subprocess.run(["ffmpeg","-nostdin","-v","error","-y","-i",str(raw),"-an","-c:v","libx264","-preset","veryfast","-crf","20","-pix_fmt","yuv420p","-vsync","0","-enc_time_base","1:1000","-video_track_timescale","90000","-movflags","+faststart",str(mp4)],check=True)
   print("NVENC_ACTUAL_CAPTURE_FAILED_CPU_FALLBACK",r["nvenc_error"],flush=True)
  subprocess.run(["ffmpeg","-nostdin","-v","error","-i",str(mp4),"-f","null","-"],check=True)
  import numpy as np
- data=json.loads(subprocess.check_output(["ffprobe","-v","error","-select_streams","v:0","-show_frames","-show_entries","frame=best_effort_timestamp_time","-of","json",str(mp4)]))
- ts=np.array([float(x["best_effort_timestamp_time"]) for x in data["frames"]]);assert len(ts)>1 and np.all(np.diff(ts)>0)
+ def timestamps(path):
+  data=json.loads(subprocess.check_output(["ffprobe","-v","error","-select_streams","v:0","-show_frames","-show_entries","frame=best_effort_timestamp_time","-of","json",str(path)]))
+  return np.array([float(x["best_effort_timestamp_time"]) for x in data["frames"]])
+ source_ts=timestamps(raw);encoded_ts=timestamps(mp4)
+ source_monotonic=bool(len(source_ts)>1 and np.all(np.diff(source_ts)>0))
+ encoded_monotonic=bool(len(encoded_ts)>1 and np.all(np.diff(encoded_ts)>0))
+ r["source_timestamp_monotonic"]=source_monotonic;r["encoded_timestamp_monotonic"]=encoded_monotonic
+ r["export_timestamp_pass"]=bool(source_monotonic and encoded_monotonic and len(source_ts)==len(encoded_ts) and np.max(np.abs((source_ts-source_ts[0])-(encoded_ts-encoded_ts[0])))<=.002)
+ ts=source_ts;assert len(ts)>1 and ts[-1]>ts[0]
  ts-=ts[0];gaps=np.diff(ts)
  # Check motion freshness on the actual recorded frames, not container metadata.
  import cv2
- c=cv2.VideoCapture(str(mp4));last=None;changes=[]
+ c=cv2.VideoCapture(str(raw));last=None;changes=[]
  while True:
   ok,f=c.read()
   if not ok:break
   x=cv2.resize(cv2.cvtColor(f,cv2.COLOR_BGR2GRAY),(240,122),interpolation=cv2.INTER_AREA).astype(np.int16)
   changes.append(float(np.abs(x-last).mean()) if last is not None else 0);last=x
- c.release();assert len(changes)==len(ts)
+ c.release();r["source_decode_count_pass"]=len(changes)==len(ts)
+ n=min(len(changes),len(ts));ts=ts[:n];changes=changes[:n];assert n>1
  changes=np.asarray(changes);active=[]
  for e in r["events"]:
   if e["key"]=="Enter":continue
   a=e["planned"]+.4;b=e["planned"]+e["hold"]-.2;mask=(ts>=a)&(ts<=b)
   active.append({"key":e["key"],"start":a,"changed_per_s":float((changes[mask]>.25).sum()/(b-a))})
  rate=float((len(ts)-1)/ts[-1])
- r.update({"frames":len(ts),"actual_encoded_fps":rate,"duration":float(ts[-1]),"p95_gap_ms":float(np.quantile(gaps,.95)*1000),"max_gap_ms":float(gaps.max()*1000),"motion_windows":active,"source_60_gate":bool(rate>=58.2 and len(ts)>=3600 and np.quantile(gaps,.95)<=.025 and gaps.max()<=.05 and all(e["changed_per_s"]>=51 for e in active)),"source_30_gate":bool(rate>=29.1 and all(e["changed_per_s"]>=25.5 for e in active)),"state_verified":False,"video_sha256":hashlib.sha256(mp4.read_bytes()).hexdigest()})
+ r.update({"frames":len(ts),"actual_encoded_fps":rate,"duration":float(ts[-1]),"p95_gap_ms":float(np.quantile(gaps,.95)*1000),"max_gap_ms":float(gaps.max()*1000),"motion_windows":active,"source_60_gate":bool(source_monotonic and r["source_decode_count_pass"] and rate>=58.2 and len(ts)>=3600 and np.quantile(gaps,.95)<=.025 and gaps.max()<=.05 and all(e["changed_per_s"]>=51 for e in active)),"source_30_gate":bool(source_monotonic and r["source_decode_count_pass"] and rate>=29.1 and all(e["changed_per_s"]>=25.5 for e in active)),"state_verified":False,"source_sha256":hashlib.sha256(raw.read_bytes()).hexdigest(),"video_sha256":hashlib.sha256(mp4.read_bytes()).hexdigest()})
  (out/"report.json").write_text(json.dumps(r,indent=2))
  return {k:v for k,v in r.items() if k not in ("presented_frames","events")}
