@@ -1,0 +1,47 @@
+name: Modal private cost audit
+on:
+  push:
+    branches: [qa/modal-auth-preflight-20261214]
+    paths: ['.github/workflows/modal-private-cost-audit.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install modal==1.7.0 cryptography==45.0.5
+      - name: Fetch and encrypt workspace billing and resource report
+        run: |
+          python - <<'PY'
+          import json,subprocess,base64,os
+          from pathlib import Path
+          from cryptography.hazmat.primitives import serialization,hashes
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          def query(args):
+           p=subprocess.run(["modal","billing",*args,"--json"],capture_output=True,timeout=40)
+           if p.returncode:return {"unavailable":True}
+           return json.loads(p.stdout)
+          data={"summary":query(["summary","--for","this month"]),"rates":query(["rates"]),"report":query(["report","--for","today","--resolution","h","--show-resources"])}
+          assert "billed_cost" in data["summary"]
+          pub=serialization.load_pem_public_key("-----BEGIN PUBLIC KEY-----\nMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAqgGJol2pDJZJiBHicb1D\nFObTXrqJISxlRyubGZtWHKvETapMRYwiJQDEYb5+pKn3Lx5w2Gsa14PRMvVQSFQw\nxn7VB39VAq6pxZJ0yI0wy/XAGBMEJ4XclJmbHVDGJPtwZDj7NqXLOlsyG/D3lSgS\nTCjm1OO8iWHkTzVcKAAmDIsQFfVnxbrVrCvpWDKososf8aeLm53cI8mblHH5GXFF\n0dLu3YT4cidt3CVjYPfNZeBvfGTUJXtB9/3sDKLANVq8EtmMAqNun3aUayXiOV+n\nLZHZ1Lk/I0GeJSIQKvsUTociaNys4eKaG6PfqNF3Op9+tf5iYw2vYfugmgA09sYY\ncXNlsVpVgw4BtCVED/iRMSP0H/Jodw+38jJrcN9V6/RV46UNKj4xFRT+hZQV5t0r\nPtavMov/ka/HA+4/iOUm/AM5vlO+n7VqfZ6+GVT3pTt5qmpBd7rtccZUY8p2Gaih\n3ue3Cw99TUNy8tk8Wrg2wm9uN7MkgbojD46RqPgVG54TAgMBAAE=\n-----END PUBLIC KEY-----".encode())
+          k=AESGCM.generate_key(bit_length=256); nonce=os.urandom(12)
+          ct=AESGCM(k).encrypt(nonce,json.dumps(data).encode(),None)
+          wrapped=pub.encrypt(k,padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+          enc=lambda x:base64.b64encode(x).decode()
+          Path("sealed").mkdir()
+          Path("sealed/cost.json").write_text(json.dumps({"key":enc(wrapped),"nonce":enc(nonce),"data":enc(ct)}))
+          print("BILLING_RETRIEVED_AND_SEALED")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sealed-cost-audit
+          path: sealed/cost.json
+          retention-days: 1
