@@ -1,0 +1,136 @@
+name: Godot Mitsuba DrJit CPU material bridge
+on:
+  push:
+    branches: [qa/godot-public-dependency-smoke]
+    paths: [.github/workflows/godot-mitsuba-material-smoke.yml]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  material:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      LIBGL_ALWAYS_SOFTWARE: "1"
+      OMP_NUM_THREADS: "2"
+    steps:
+      - name: Differentiable inverse material fit and actual native Godot verification
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          python3 -m venv venv
+          venv/bin/pip install mitsuba==3.7.1 numpy==2.2.6
+          cat > fit.py <<'PY'
+          import json, os, pathlib
+          import numpy as np
+          import mitsuba as mi
+          import drjit as dr
+          mi.set_variant("llvm_ad_rgb")
+          T=mi.ScalarTransform4f
+          scene=mi.load_dict({
+          "type":"scene","integrator":{"type":"prb","max_depth":3},
+          "sensor":{"type":"perspective","to_world":T().look_at(origin=[0,0,3],target=[0,0,0],up=[0,1,0]),"fov":45,
+          "film":{"type":"hdrfilm","width":32,"height":32,"rfilter":{"type":"box"}},
+          "sampler":{"type":"independent","sample_count":32}},
+          "light":{"type":"constant","radiance":{"type":"rgb","value":[1.,1.,1.]}},
+          "panel":{"type":"rectangle","to_world":T().scale([2,2,1]),"bsdf":{"type":"diffuse","reflectance":{"type":"rgb","value":[.72,.38,.16]}}}
+          })
+          params=mi.traverse(scene);key="panel.bsdf.reflectance.value"
+          target_color=np.array([.72,.38,.16])
+          initial_color=np.array([.2,.65,.65])
+          target=mi.render(scene,params,spp=64,seed=5)
+          params[key]=mi.Color3f(*initial_color);params.update()
+          baseline=float(dr.mean(dr.square(mi.render(scene,params,spp=64,seed=7)-target))[0])
+          opt=mi.ad.Adam(lr=.04)
+          opt[key]=params[key]
+          losses=[]
+          for i in range(60):
+              params.update(opt)
+              img=mi.render(scene,params,spp=32,seed=20+i)
+              loss=dr.mean(dr.square(img-target))
+              dr.backward(loss);opt.step()
+              opt[key]=dr.clip(opt[key],.01,.99)
+              losses.append(float(loss[0]))
+          params.update(opt)
+          final=float(dr.mean(dr.square(mi.render(scene,params,spp=64,seed=7)-target))[0])
+          fitted=np.array(params[key]).reshape(-1)
+          error=float(np.max(np.abs(fitted-target_color)))
+          assert final<baseline*.1 and error<.06, (baseline,final,fitted)
+          print("MITSUBA_DRJIT_RECEIPT "+json.dumps({"variant":mi.variant(),"iterations":60,"baseline_loss":baseline,"final_loss":final,"max_color_error":error,"fitted":fitted.tolist()}),flush=True)
+          def srgb(a):
+              return [float(12.92*x if x<=.0031308 else 1.055*x**(1/2.4)-.055) for x in a]
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])
+          (p/"material.json").write_text(json.dumps({"target":srgb(target_color),"baseline":srgb(initial_color),"fitted":srgb(fitted)}))
+          PY
+          venv/bin/python fit.py
+          curl -fLsS --retry 2 --max-time 120 https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip -o godot.zip
+          echo "02ec53d1cc7dbb9cc6355393c61b9ab43d1244751a124f10248a4802830788cd  godot.zip" | sha256sum -c
+          unzip -q godot.zip
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb xauth libgl1-mesa-dri
+          mkdir -p smoke renders
+          cat > smoke/project.godot <<'EOF'
+          config_version=5
+          [application]
+          config/name="PublicGodotMitsuba"
+          [display]
+          window/size/viewport_width=320
+          window/size/viewport_height=240
+          [rendering]
+          renderer/rendering_method="gl_compatibility"
+          EOF
+          cat > smoke/smoke.gd <<'GD'
+          extends SceneTree
+          
+          func _initialize():
+              call_deferred("_test")
+          func _test():
+              var args = OS.get_cmdline_user_args()
+              var specs = JSON.parse_string(FileAccess.get_file_as_string(args[0]))
+              root.size = Vector2i(320,240)
+              var scene = Node3D.new()
+              root.add_child(scene)
+              var cam = Camera3D.new()
+              scene.add_child(cam)
+              cam.position = Vector3(0,0,4)
+              cam.current = true
+              var cube = MeshInstance3D.new()
+              cube.mesh = BoxMesh.new()
+              scene.add_child(cube)
+              var mat = StandardMaterial3D.new()
+              mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+              cube.material_override = mat
+              var colors = {}
+              for key in ["target","baseline","fitted"]:
+                  var c = specs[key]
+                  mat.albedo_color = Color(c[0],c[1],c[2])
+                  await process_frame
+                  await RenderingServer.frame_post_draw
+                  var im = root.get_texture().get_image()
+                  if im == null or im.is_empty() or im.get_size() != Vector2i(320,240):
+                      quit(1)
+                      return
+                  colors[key] = im.get_pixel(160,120)
+                  if im.save_png(args[1].path_join(key+".png")) != OK:
+                      quit(2)
+                      return
+              var before = Vector3(colors["baseline"].r,colors["baseline"].g,colors["baseline"].b).distance_to(Vector3(colors["target"].r,colors["target"].g,colors["target"].b))
+              var after = Vector3(colors["fitted"].r,colors["fitted"].g,colors["fitted"].b).distance_to(Vector3(colors["target"].r,colors["target"].g,colors["target"].b))
+              if before < 0.1 or after >= before*0.25:
+                  printerr("FAIL native material fit ",before," -> ",after)
+                  quit(3)
+                  return
+              print("PASS Mitsuba fitted albedo in actual Godot framebuffer color error=", before, " -> ",after)
+              quit(0)
+          GD
+          timeout 90s xvfb-run -a ./Godot_v4.5.1-stable_linux.x86_64 --path smoke --rendering-method gl_compatibility --audio-driver Dummy --script res://smoke.gd -- "$RUNNER_TEMP/material.json" "$RUNNER_TEMP/renders"
+          sha256sum renders/*.png
+      - name: Preserve synthetic comparison evidence
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: godot-mitsuba-native-synthetic
+          path: |
+            ${{ runner.temp }}/renders/
+            ${{ runner.temp }}/material.json
+          retention-days: 1
