@@ -1,0 +1,229 @@
+name: Godot multiview texture reprojection QA
+on:
+  push:
+    branches: [qa/godot-public-dependency-smoke]
+    paths: [.github/workflows/godot-texture-reprojection.yml]
+  workflow_dispatch:
+permissions:
+  actions: read
+jobs:
+  texture:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      LIBGL_ALWAYS_SOFTWARE: "1"
+      OMP_NUM_THREADS: "4"
+    steps:
+      - name: Fetch immutable synthetic reconstruction and project textures with visibility
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          gh run download 49386600258 -R "$GITHUB_REPOSITORY" -n godot-da3-native-synthetic -D input
+          python3 -m venv venv
+          venv/bin/pip install numpy==1.26.4 open3d==0.19.0 trimesh==4.7.4 pillow==11.3.0 scipy==1.15.3 scikit-image==0.25.2
+          cat > texture.py <<'PY'
+          import os,json,pathlib,hashlib
+          import numpy as np
+          from PIL import Image
+          import trimesh
+          import open3d as o3d
+          p=pathlib.Path(os.environ["RUNNER_TEMP"]);src=p/"input"
+          r=json.loads((src/"depth-receipt.json").read_text())
+          assert hashlib.sha256((src/"mesh.glb").read_bytes()).hexdigest()==r["mesh_sha256"]
+          poses=json.loads((src/"poses.json").read_text());ids=r["train_frame_ids"]
+          assert ids==[0,1,2,4] and 3 not in ids
+          m=trimesh.load(src/"mesh.glb",force="mesh",process=False)
+          v=np.asarray(m.vertices);faces=np.asarray(m.faces);centers=v[faces].mean(1)
+          normals=np.asarray(m.face_normals)
+          scene=o3d.t.geometry.RaycastingScene()
+          scene.add_triangles(o3d.core.Tensor(v.astype(np.float32)),o3d.core.Tensor(faces.astype(np.uint32)))
+          scores=[];uvs=[]
+          for s in poses:
+              pos=np.array(s["position"]);fw=np.array(s["target"])-pos;fw/=np.linalg.norm(fw)
+              right=np.cross(fw,np.array(s["up"]));right/=np.linalg.norm(right);up=np.cross(right,fw)
+              f=128/np.tan(np.deg2rad(s["fov"])/2)
+              d=v-pos;z=d@fw
+              u=192+f*(d@right)/np.maximum(z,1e-8)
+              y=128-f*(d@up)/np.maximum(z,1e-8)
+              uv=np.stack([u/384,1-y/256],axis=1);uvs.append(uv)
+              good=(z>0)&(u>=.5)&(u<=383.5)&(y>=.5)&(y<=255.5)
+              delta=centers-pos;dist=np.linalg.norm(delta,axis=1)
+              rays=np.column_stack([np.broadcast_to(pos,delta.shape),delta]).astype(np.float32)
+              hits=scene.cast_rays(o3d.core.Tensor(rays))
+              t=hits["t_hit"].numpy()
+              visible=(np.abs(t-1)<.008)&good[faces].all(axis=1)
+              cos=np.abs((normals*delta).sum(1)/np.maximum(dist,1e-8))
+              central=np.linalg.norm(uv[faces].mean(1)-.5,axis=1)
+              score=np.where(visible,(cos+.15)/(dist+.1)/(1+central),-1.)
+              scores.append(score)
+          scores=np.array(scores)
+          pick=scores.argmax(0);pick[scores.max(0)<0]=-1
+          out=trimesh.Scene()
+          for j,frame in enumerate(ids):
+              group=np.flatnonzero(pick==j)
+              if not len(group):continue
+              ix=faces[group].ravel()
+              mesh=trimesh.Trimesh(vertices=v[ix],faces=np.arange(len(ix)).reshape(-1,3),process=False)
+              img=Image.open(src/"decoded"/f"{frame:03}.png").convert("RGB")
+              mesh.visual=trimesh.visual.texture.TextureVisuals(uv=uvs[j][ix],image=img)
+              out.add_geometry(mesh,node_name=f"Texture_{frame}")
+          fallback=np.flatnonzero(pick<0)
+          if len(fallback):
+              ix=faces[fallback].ravel()
+              mesh=trimesh.Trimesh(vertices=v[ix],faces=np.arange(len(ix)).reshape(-1,3),vertex_colors=np.asarray(m.visual.vertex_colors)[ix],process=False)
+              out.add_geometry(mesh,node_name="Fallback")
+          assert sum(len(x.faces) for x in out.geometry.values())==len(faces)
+          (p/"textured.glb").write_bytes(out.export(file_type="glb"))
+          # Interpolate pose for source frame 3, never use its pixels for texturing.
+          from scipy.spatial.transform import Rotation,Slerp
+          def basis(s):
+              fw=np.array(s["target"])-s["position"];fw/=np.linalg.norm(fw)
+              rr=np.cross(fw,s["up"]);rr/=np.linalg.norm(rr)
+              return np.column_stack([rr,np.cross(rr,fw),-fw])
+          a,b=poses[2],poses[3]
+          mat=Slerp([0,1],Rotation.from_matrix([basis(a),basis(b)]))([.5]).as_matrix()[0]
+          pos=(np.array(a["position"])+b["position"])/2
+          held={"position":pos.tolist(),"target":(pos-mat[:,2]).tolist(),"up":mat[:,1].tolist(),"fov":(a["fov"]+b["fov"])/2}
+          (p/"poses.json").write_text(json.dumps(poses+[held]))
+          print("TEXTURE_RECEIPT "+json.dumps({"triangles":len(faces),"projected_triangles":int((pick>=0).sum()),"fallback_triangles":len(fallback),"source_frame_ids":ids,"heldout_id":3,"geometry_unchanged":True}),flush=True)
+          PY
+          venv/bin/python texture.py
+      - name: Native render both candidates and heldout view
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fLsS --retry 2 --max-time 120 https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip -o godot.zip
+          echo "02ec53d1cc7dbb9cc6355393c61b9ab43d1244751a124f10248a4802830788cd  godot.zip" | sha256sum -c
+          unzip -q godot.zip
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb xauth libgl1-mesa-dri
+          mkdir -p smoke base candidate
+          cat > smoke/project.godot <<'EOF'
+          config_version=5
+          [application]
+          config/name="PublicGodotTextureQA"
+          [display]
+          window/size/viewport_width=384
+          window/size/viewport_height=256
+          [rendering]
+          renderer/rendering_method="gl_compatibility"
+          EOF
+          cat > smoke/smoke.gd <<'GD'
+          extends SceneTree
+          var count: int = 0
+          func _initialize():
+              call_deferred("_test")
+          func prepare(n: Node):
+              if n is MeshInstance3D and n.mesh != null:
+                  count += 1
+                  for i in range(n.mesh.get_surface_count()):
+                      var old = n.mesh.surface_get_material(i)
+                      var mat: StandardMaterial3D
+                      if old is StandardMaterial3D:
+                          mat = old.duplicate()
+                      else:
+                          mat = StandardMaterial3D.new()
+                      mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+                      mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+                      mat.vertex_color_use_as_albedo = mat.albedo_texture == null
+                      n.set_surface_override_material(i,mat)
+              for ch in n.get_children():
+                  prepare(ch)
+          func vec(a: Array):
+              return Vector3(a[0],a[1],a[2])
+          func fail(msg: String):
+              printerr("FAIL "+msg)
+              quit(1)
+          func _test():
+              var args = OS.get_cmdline_user_args()
+              root.size = Vector2i(384,256)
+              var doc = GLTFDocument.new()
+              var state = GLTFState.new()
+              if doc.append_from_file(args[0],state)!=OK:
+                  fail("GLB")
+                  return
+              var scene=doc.generate_scene(state)
+              if scene==null:
+                  fail("scene")
+                  return
+              root.add_child(scene)
+              prepare(scene)
+              if count==0:
+                  fail("mesh")
+                  return
+              var env=WorldEnvironment.new()
+              env.environment=Environment.new()
+              env.environment.background_mode=Environment.BG_COLOR
+              env.environment.background_color=Color(0.01,0.01,0.01)
+              root.add_child(env)
+              var cam=Camera3D.new()
+              root.add_child(cam)
+              cam.current=true
+              cam.near=0.001
+              cam.far=50
+              var specs=JSON.parse_string(FileAccess.get_file_as_string(args[1]))
+              for i in range(specs.size()):
+                  var s=specs[i]
+                  cam.position=vec(s["position"])
+                  cam.look_at(vec(s["target"]),vec(s["up"]))
+                  cam.fov=s["fov"]
+                  await process_frame
+                  await RenderingServer.frame_post_draw
+                  var im=root.get_texture().get_image()
+                  if im==null or im.is_empty() or im.get_size()!=Vector2i(384,256):
+                      fail("frame")
+                      return
+                  if im.save_png(args[2].path_join("%03d.png"%i))!=OK:
+                      fail("save")
+                      return
+              quit(0)
+          GD
+          timeout 90s xvfb-run -a ./Godot_v4.5.1-stable_linux.x86_64 --path smoke --rendering-method gl_compatibility --audio-driver Dummy --script res://smoke.gd -- "$RUNNER_TEMP/input/mesh.glb" "$RUNNER_TEMP/poses.json" "$RUNNER_TEMP/base"
+          timeout 90s xvfb-run -a ./Godot_v4.5.1-stable_linux.x86_64 --path smoke --rendering-method gl_compatibility --audio-driver Dummy --script res://smoke.gd -- "$RUNNER_TEMP/textured.glb" "$RUNNER_TEMP/poses.json" "$RUNNER_TEMP/candidate"
+          cat > qa.py <<'PY'
+          import os,pathlib,json,hashlib
+          import numpy as np
+          from PIL import Image,ImageDraw
+          from skimage.metrics import structural_similarity
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])
+          ids=[0,1,2,4,3];rows=[];before=[];after=[]
+          sheet=Image.new("RGB",(1152,5*280),"white");draw=ImageDraw.Draw(sheet)
+          for j,i in enumerate(ids):
+              ref=Image.open(p/"input"/"decoded"/f"{i:03}.png").convert("RGB")
+              base=Image.open(p/"base"/f"{j:03}.png").convert("RGB")
+              candidate=Image.open(p/"candidate"/f"{j:03}.png").convert("RGB")
+              r=np.asarray(ref)
+              def score(im):
+                  s,m=structural_similarity(r,np.asarray(im),channel_axis=2,data_range=255,full=True)
+                  m=m.mean(2)
+                  return float(s),np.array([m[y:y+32,x:x+32].mean() for y in range(0,256,32) for x in range(0,384,32)])
+              a,x=score(base);b,y=score(candidate);before.extend(x);after.extend(y)
+              rows.append({"frame":i,"heldout":i==3,"before":a,"after":b,"delta":b-a})
+              draw.text((3,j*280+4),f"Reference {i}"+(" HOLDOUT" if i==3 else ""),fill="black")
+              draw.text((387,j*280+4),f"Baseline {a:.4f}",fill="black")
+              draw.text((771,j*280+4),f"Texture {b:.4f}",fill="black")
+              for k,im in enumerate([ref,base,candidate]):sheet.paste(im,(k*384,j*280+24))
+          before=np.array(before);after=np.array(after)
+          def dist(a):return {"red":int((a<.8).sum()),"yellow":int(((a>=.8)&(a<.9)).sum()),"green":int((a>=.9).sum()),"above_095":int((a>=.95).sum())}
+          a=np.mean([x["before"] for x in rows[:4]]);b=np.mean([x["after"] for x in rows[:4]])
+          # No change to production baseline; accept only if observed and independent holdout improve, with no meaningful regional regressions.
+          reg=int((after<before-.01).sum())
+          receipt={"rows":rows,"observed_before":float(a),"observed_after":float(b),"regions_before":dist(before),"regions_after":dist(after),"regional_regressions_gt_001":reg,"promotion_allowed":bool(b>a and rows[-1]["delta"]>=0 and reg==0),"scope":"synthetic fixed geometry; interpolated holdout camera; no source frame 3 used in optimization"}
+          sheet.save(p/"comparison.png")
+          (p/"texture-qa.json").write_text(json.dumps(receipt,indent=2))
+          print("NATIVE_TEXTURE_QA "+json.dumps(receipt),flush=True)
+          PY
+          venv/bin/python qa.py
+      - name: Preserve independent QA evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: godot-native-texture-qa
+          path: |
+            ${{ runner.temp }}/comparison.png
+            ${{ runner.temp }}/texture-qa.json
+            ${{ runner.temp }}/textured.glb
+          retention-days: 1
+          if-no-files-found: ignore
