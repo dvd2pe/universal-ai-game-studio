@@ -1,0 +1,62 @@
+name: QA autonomous continuation probe
+on:
+  push:
+    branches: [qa/autonomous-queue-085]
+    paths: ['.github/workflows/qa-autonomous-queue.yml']
+  workflow_dispatch:
+    inputs:
+      generation:
+        required: true
+        type: string
+      parent_run:
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: write
+jobs:
+  probe:
+    if: github.ref == 'refs/heads/qa/autonomous-queue-085'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GENERATION: ${{ inputs.generation || '0' }}
+      PARENT: ${{ inputs.parent_run || '0' }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: continuation-probe
+          run-id: ${{ inputs.parent_run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/prior
+      - name: Verify actual persisted checkpoint and next-stage dispatch contract
+        run: |
+          python - <<'PY'
+          import json,os,pathlib,hashlib
+          p=pathlib.Path(os.environ["RUNNER_TEMP"]);g=int(os.environ["GENERATION"]);rid=int(os.environ["GITHUB_RUN_ID"])
+          assert 0<=g<=2
+          if g:
+           prior=json.loads((p/"prior/receipt.json").read_text())
+           assert prior["generation"]==g-1 and prior["run_id"]==int(os.environ["PARENT"])
+           assert prior["checkpoint_sha256"]==hashlib.sha256(str(prior["state"]).encode()).hexdigest()
+           state=prior["state"]+g+1
+          else:
+           assert os.environ["PARENT"]=="0"
+           state=1
+          out=p/"out";out.mkdir()
+          receipt={"scope":"dispatch transport qualification only; not a gameplay test","generation":g,"run_id":rid,"parent_run":int(os.environ["PARENT"]),"state":state,"checkpoint_sha256":hashlib.sha256(str(state).encode()).hexdigest(),"next":g+1 if g<2 else None}
+          (out/"receipt.json").write_text(json.dumps(receipt))
+          print("QUEUE_PROBE_RECEIPT "+json.dumps(receipt))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: continuation-probe
+          path: ${{ runner.temp }}/out/receipt.json
+          retention-days: 1
+      - name: Dispatch successor without user input
+        if: env.GENERATION != '2'
+        run: |
+          gh workflow run qa-autonomous-queue.yml --repo "$GITHUB_REPOSITORY" --ref qa/autonomous-queue-085 -f generation="$((GENERATION+1))" -f parent_run="$GITHUB_RUN_ID"
+          echo "SUCCESSOR_DISPATCH_ACCEPTED"
