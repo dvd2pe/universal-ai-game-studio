@@ -16,9 +16,33 @@ jobs:
       - run: sudo apt-get update -qq && sudo apt-get install -y lua5.1
       - name: Run real Lua 5.1 simulation assertions
         working-directory: qa/entity-qa
-        run: lua5.1 test_entity_world.lua | tee "$RUNNER_TEMP/entity-result.txt"
+        run: |
+          set -o pipefail
+          lua5.1 test_entity_world.lua | tee "$RUNNER_TEMP/entity-result.txt"
       - uses: actions/upload-artifact@v4
         with:
           name: entity-logic-receipt
           path: ${{ runner.temp }}/entity-result.txt
+          retention-days: 7
+  capture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: qa/entity-qa
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          pip install playwright==1.51.0 numpy==1.26.4 opencv-python-headless==4.11.0.86
+          python -m playwright install --with-deps chromium
+          sudo apt-get install -y xvfb ffmpeg
+      - name: Record actual 60 FPS moving display and verify cadence
+        run: xvfb-run -a -s '-screen 0 960x540x24 -ac +extension GLX' python qa/entity-qa/capture_rate_qa.py evidence --seconds 10 --fps 60
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: capture-rate-receipt
+          path: evidence/capture-report.json
           retention-days: 7
