@@ -1,0 +1,24 @@
+name: Godot verified runtime for isolated private QA
+on:
+  push:
+    branches: [qa/godot-public-dependency-smoke]
+    paths: [.github/workflows/godot-runtime-transfer.yml]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  runtime:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Fetch and verify official runtime only
+        run: |
+          set -euo pipefail
+          curl -fLsS --retry 2 --max-time 120 https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip -o "$RUNNER_TEMP/godot.zip"
+          echo "02ec53d1cc7dbb9cc6355393c61b9ab43d1244751a124f10248a4802830788cd  $RUNNER_TEMP/godot.zip" | sha256sum -c
+          unzip -t "$RUNNER_TEMP/godot.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: godot-official-runtime
+          path: ${{ runner.temp }}/godot.zip
+          retention-days: 1
