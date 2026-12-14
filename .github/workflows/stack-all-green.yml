@@ -1,0 +1,73 @@
+name: Stack qualification CPU alternatives
+on:
+  push:
+    branches: [qa/stack-all-green]
+    paths: ['.github/workflows/stack-all-green.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: stack-all-green-cpu
+  cancel-in-progress: false
+jobs:
+  qualify:
+    strategy:
+      fail-fast: false
+      matrix:
+        stage: [sam2, mvs, optuna]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install CPU dependencies
+        run: pip install numpy==1.26.4 opencv-python-headless==4.11.0.86 optuna==4.8.0
+      - name: Restore SAM2 official pinned source and tiny checkpoint
+        if: matrix.stage == 'sam2'
+        env:
+          SAM2_BUILD_CUDA: '0'
+        run: |
+          set -euo pipefail
+          pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cpu
+          curl -fL --retry 2 -o "$RUNNER_TEMP/sam2.tar.gz" https://codeload.github.com/facebookresearch/sam2/tar.gz/2b90b9f5ceec907a1c18123530e92e794ad901a4
+          echo "1f2fbfad3ffa38110368abac76c6ef9df9c282a66d5c2807bc94abf4d2fb30f8  $RUNNER_TEMP/sam2.tar.gz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/sam2"
+          tar -xzf "$RUNNER_TEMP/sam2.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/sam2"
+          pip install "$RUNNER_TEMP/sam2"
+          curl -fL --retry 2 -o "$RUNNER_TEMP/sam2.1_hiera_tiny.pt" https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt
+          echo "SAM2_CHECKPOINT=$RUNNER_TEMP/sam2.1_hiera_tiny.pt" >> "$GITHUB_ENV"
+      - name: Run qualification alternatives
+        run: python qa/stack/qualify.py "${{ matrix.stage }}" "$RUNNER_TEMP/results"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stack-${{ matrix.stage }}-receipt
+          path: ${{ runner.temp }}/results/receipt.json
+          retention-days: 1
+          if-no-files-found: warn
+  report:
+    needs: qualify
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: stack-*-receipt
+          path: receipts
+      - name: Fail closed on missing receipts or production scope
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          records={r['component']:r for r in (json.loads(p.read_text()) for p in Path('receipts').glob('*/receipt.json'))}
+          for n in ('sam2','mvs','optuna'):
+            r=records.get(n,{})
+            print(n,'PARTIAL' if r.get('checks') and all(r['checks'].values()) else 'RED',r.get('scope','MISSING'))
+          print('STACK_NOT_ALL_GREEN: fixture evidence only; private/native and CUDA qualification remain outstanding')
+          assert len(records)==3 and all(all(r['checks'].values()) for r in records.values())
+          PY
