@@ -1,0 +1,68 @@
+name: Modal batched CUDA video scoring qualification
+on:
+  push:
+    branches: [qa/modal-auth-preflight-20261214]
+    paths: ['.github/workflows/modal-batched-video-qa.yml']
+permissions:
+  contents: read
+concurrency:
+  group: modal-gpu-qualification
+  cancel-in-progress: false
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: qa/entity-qa
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          pip install modal==1.7.0
+          modal billing summary --for "this month" --json > "$RUNNER_TEMP/modal-billing.json"
+          python - <<'PY'
+          import json,decimal,os
+          d=json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"modal-billing.json")))
+          assert 0<=decimal.Decimal(d["metered_cost"])<25 and decimal.Decimal(d["billed_cost"])==0
+          print("CREDIT_HEADROOM_PASS")
+          PY
+      - name: Benchmark bounded CUDA batch sizes, exact CPU parity and transfer overhead
+        run: |
+          cat > gpu_benchmark.py <<'PY'
+          import modal,json
+          from pathlib import Path
+          app=modal.App("game-factory-batched-video-qualification")
+          image=(modal.Image.from_registry("nvidia/cuda:12.4.1-devel-ubuntu22.04",add_python="3.11")
+           .pip_install("numpy==1.26.4","scipy==1.15.3","cupy-cuda12x==13.4.1","opencv-python-headless==4.11.0.86")
+           .add_local_file("qa/entity-qa/gpu_batch_ssim.py","/root/gpu_batch_ssim.py"))
+          @app.function(image=image,gpu="L4",cpu=2,memory=4096,timeout=120,startup_timeout=180,max_containers=1,scaledown_window=2,retries=0)
+          def bench():
+           from gpu_batch_ssim import qualify
+           return qualify()
+          @app.local_entrypoint()
+          def main():
+           r=bench.remote();Path("evidence").mkdir(exist_ok=True)
+           Path("evidence/gpu-batch.json").write_text(json.dumps(r,indent=2))
+           print(json.dumps(r),flush=True)
+          PY
+          timeout 330s modal run gpu_benchmark.py
+      - name: Confirm zero billed cost after test
+        if: always()
+        run: |
+          modal billing summary --for "this month" --json > "$RUNNER_TEMP/modal-post.json"
+          python - <<'PY'
+          import json,decimal,os
+          assert decimal.Decimal(json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"modal-post.json")))["billed_cost"])==0
+          print("ZERO_BILLED_COST_POSTCHECK")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: modal-batch-video-receipt
+          path: evidence/gpu-batch.json
+          retention-days: 7
