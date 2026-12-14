@@ -1,0 +1,30 @@
+name: V5 Optuna Defold integration fixture
+on:
+  push:
+    branches: [qa/modal-auth-preflight-20261214]
+    paths: ['.github/workflows/v5-optuna-defold-fixture.yml']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: qa/entity-qa
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Compile independent native geometry fixture
+        run: |
+          pip install numpy==1.26.4 scipy==1.15.3 trimesh==4.7.4 pillow==11.3.0 optuna==4.5.0 scikit-image==0.25.2 playwright==1.51.0
+          python qa/entity-qa/optuna_defold_fixture.py build "$RUNNER_TEMP/fixture"
+          curl -fsSL --retry 2 --max-time 150 https://github.com/defold/defold/releases/download/1.14.1/bob.jar -o "$RUNNER_TEMP/bob.jar"
+          printf '%s  %s\n' f47e0d21fee84c3c1f56adfe5feb1c328f83df9e4fe26f2616a5392b9b710b45 "$RUNNER_TEMP/bob.jar" | sha256sum -c
+          cd "$RUNNER_TEMP/fixture"
+          "$JAVA_HOME_25_X64/bin/java" -jar "$RUNNER_TEMP/bob.jar" --platform wasm-web --architectures wasm-web --variant debug --archive --bundle-output "$RUNNER_TEMP/bundle" build bundle
+      - name: Verify native optimizer integration only
+        run: |
+          python -m playwright install --with-deps chromium
+          timeout 110s python qa/entity-qa/optuna_defold_fixture.py test "$RUNNER_TEMP/bundle"
