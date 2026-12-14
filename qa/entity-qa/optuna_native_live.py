@@ -60,12 +60,15 @@ def run(bundle,reference,worker):
       prefix+=c;command(c,"QA_DIGIT "+prefix)
      command("F8","QA_APPLIED "+code)
     # Disjoint mask spaces ensure workers do not render duplicate configurations.
-    mask_choices=[10,2] if worker==0 else [14,6]
+    mask_choices=[10] if worker==0 else [14]
     study=optuna.create_study(direction="minimize",sampler=optuna.samplers.TPESampler(seed=97+worker,n_startup_trials=5))
     domains={f"d{i}":list(range(max(0,int(c)-2),min(8,int(c)+2)+1)) for i,c in enumerate(code)}
     study.enqueue_trial(dict(mask=mask_choices[0],**{f"d{i}":int(c) for i,c in enumerate(code)}))
+    # Warm start with local one-coordinate changes before TPE proposes joint changes.
+    for i,delta in [(0,-1),(1,-1),(2,1),(3,-1),(4,1),(6,-1)]:
+     p={f"d{k}":int(c) for k,c in enumerate(code)};p[f"d{i}"]=max(min(domains[f"d{i}"]),min(max(domains[f"d{i}"]),p[f"d{i}"]+delta));study.enqueue_trial(dict(mask=mask_choices[0],**p),skip_if_exists=True)
     seen=set();duplicates=0
-    while len(history)<16 and time.monotonic()-start<210:
+    while len(history)<20 and time.monotonic()-start<220:
      trial=study.ask()
      mask=trial.suggest_categorical("mask",mask_choices)
      digits="".join(str(trial.suggest_categorical(k,v)) for k,v in domains.items())
