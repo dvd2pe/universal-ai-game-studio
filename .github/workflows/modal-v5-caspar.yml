@@ -35,7 +35,7 @@ jobs:
           import modal,json
           app=modal.App("game-factory-v5-caspar-qualification")
           image=(modal.Image.from_registry("nvidia/cuda:12.8.1-runtime-ubuntu22.04",add_python="3.11")
-           .apt_install("curl","unzip","libgl1","libgomp1","libglib2.0-0","libx11-6")
+           .apt_install("curl","unzip","libgl1","libopengl0","libegl1","libglx0","libgomp1","libglib2.0-0","libx11-6","libxext6","libxcb1")
            .run_commands("mkdir -p /opt/colmap /tmp/caspar && cd /tmp/caspar && curl -fsSL --retry 2 --max-time 240 https://github.com/lyehe/build_gpu_colmap/releases/download/v4.2.1/SHA256SUMS.txt -o SHA256SUMS.txt && curl -fsSL --retry 2 --max-time 300 https://github.com/lyehe/build_gpu_colmap/releases/download/v4.2.1/COLMAP-4.2.1-ubuntu-22.04-CUDA-Caspar.zip -o COLMAP-4.2.1-ubuntu-22.04-CUDA-Caspar.zip && grep 'COLMAP-4.2.1-ubuntu-22.04-CUDA-Caspar.zip$' SHA256SUMS.txt | sha256sum -c && unzip -q COLMAP-4.2.1-ubuntu-22.04-CUDA-Caspar.zip -d /opt/colmap && rm -rf /tmp/caspar",
                          "curl -fsSL --retry 2 --max-time 60 https://raw.githubusercontent.com/lyehe/build_gpu_colmap/v4.2.1/scripts/validate_caspar_sample.py -o /root/validate_caspar_sample.py"))
           @app.function(image=image,gpu="L4",cpu=4,memory=8192,timeout=180,startup_timeout=600,max_containers=1,scaledown_window=2,retries=0)
@@ -46,6 +46,9 @@ jobs:
            print("CASPAR_EXECUTABLE",str(p),flush=True)
            env=os.environ.copy();libs=list({str(x.parent) for x in Path("/opt/colmap").rglob("*.so*") if x.is_file()})
            env["LD_LIBRARY_PATH"]=":".join(libs+[env.get("LD_LIBRARY_PATH","")])
+           deps=subprocess.run(["ldd",str(p)],env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,check=True).stdout
+           missing=[s.strip() for s in deps.splitlines() if "not found" in s]
+           assert not missing,missing
            start=time.monotonic()
            r=subprocess.run(["python","/root/validate_caspar_sample.py","--colmap",str(p),"--images","12","--points","500","--solver-iter-max","40"],env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=100)
            print(r.stdout,flush=True)
@@ -65,3 +68,5 @@ jobs:
           assert decimal.Decimal(json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"modal-post.json")))["billed_cost"])==0
           print("ZERO_BILLED_COST_POSTCHECK")
           PY
+
+# Fix observed libOpenGL.so.0 loader failure and validate shared libraries before the GPU test.
