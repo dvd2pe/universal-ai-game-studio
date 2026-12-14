@@ -12,7 +12,18 @@ def write(path,s):
 m=trimesh.load(src/"mesh.glb",force="mesh",process=False)
 S=np.diag([1,-1,-1]);v=(np.asarray(m.vertices)@S).astype("<f4")
 f=np.asarray(m.faces).astype("<u2").ravel()
-n=(np.asarray(m.vertex_normals)@S).astype("<f4")
+# Repair cancellation at non-manifold vertices using the largest incident face normal.
+n=(np.asarray(m.vertex_normals)@S).astype(np.float64)
+lens=np.linalg.norm(n,axis=1);bad=lens<1e-8
+faces=f.reshape(-1,3).astype(int);cross=np.cross(v[faces[:,1]]-v[faces[:,0]],v[faces[:,2]]-v[faces[:,0]])
+areas=np.linalg.norm(cross,axis=1);assert (areas>1e-10).all()
+for j in np.argsort(areas):
+ for k in faces[j]:
+  if bad[k]:n[k]=cross[j]
+lens=np.linalg.norm(n,axis=1);assert (lens>1e-10).all()
+n=(n/lens[:,None]).astype("<f4")
+assert np.max(np.abs(np.linalg.norm(n,axis=1)-1))<1e-5
+print("NORMALS_REPAIRED",int(bad.sum()))
 assert v.shape==(24561,3) and len(f)==120000 and f.max()<len(v)
 uv=np.zeros((len(v),2),dtype="<f4")
 raw=b"";views=[];access=[]
