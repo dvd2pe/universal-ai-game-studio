@@ -1,0 +1,284 @@
+name: Godot DA3 high resolution geometry experiment
+on:
+  push:
+    branches: [qa/godot-public-dependency-smoke]
+    paths: [.github/workflows/godot-da3-highres-geometry.yml]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  geometry:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      LIBGL_ALWAYS_SOFTWARE: "1"
+      OMP_NUM_THREADS: "4"
+      OPENBLAS_NUM_THREADS: "2"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Real DA3-BASE multiview CPU inference and TSDF mesh
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          python3 -m venv venv
+          venv/bin/pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cpu
+          venv/bin/pip install numpy==1.26.4 open3d==0.19.0 trimesh==4.7.4 scipy==1.15.3 scikit-image==0.25.2 opencv-python==4.11.0.86 pillow==11.3.0 'huggingface_hub<1.0' einops imageio omegaconf evo e3nn moviepy==1.0.3 plyfile pillow_heif safetensors pycolmap typer tqdm jaxtyping
+          curl -fLsS --retry 2 --max-time 120 https://codeload.github.com/ByteDance-Seed/Depth-Anything-3/tar.gz/3d835ec1a5802d64a8b8b15f817a1ab54809bfe4 -o da3.tar.gz
+          echo "98aa2dd53ab44b96cef5190ae4841c6ae51797d099b784e08e12a1a55bd3a69b  da3.tar.gz" | sha256sum -c
+          mkdir da3-src
+          tar -xzf da3.tar.gz -C da3-src --strip-components=1
+          export PYTHONPATH="$RUNNER_TEMP/da3-src/src"
+          # CPU compatibility: disable half precision autocast on CPU, preserving weights and network.
+          sed -i 's/with torch.autocast(device_type=image.device.type, dtype=autocast_dtype):/with torch.autocast(device_type=image.device.type, dtype=autocast_dtype, enabled=image.device.type == "cuda"):/' da3-src/src/depth_anything_3/api.py
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg libgl1 libglib2.0-0t64
+          cat > reconstruct.py <<'PY'
+          import os, json, pathlib, hashlib, time, subprocess
+          import numpy as np
+          from PIL import Image
+          import torch
+          import trimesh
+          import open3d as o3d
+          from huggingface_hub import model_info, snapshot_download
+          from depth_anything_3.api import DepthAnything3
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])
+          torch.set_num_threads(min(4,os.cpu_count() or 1))
+          # Independently generated synthetic multi-view sequence; no game assets.
+          # An analytic ray renderer supplies perspective parallax and depth ground truth.
+          W,H=384,256
+          f=300.
+          yy,xx=np.mgrid[0:H,0:W]
+          dirs=np.stack(((xx-W/2)/f,(yy-H/2)/f,np.ones((H,W))),axis=-1)
+          imgs=[];truth=[]
+          boxes=[([-1.5,-1.15,3.8],[-.3,1.3,4.7],[.78,.42,.18]),([.35,-.65,2.4],[1.35,1.3,3.2],[.14,.45,.72]),([-2.7,-1.7,6.1],[-1.85,1.3,7.2],[.65,.18,.16]),([1.7,-1.25,5],[2.5,1.3,6],[.26,.62,.22])]
+          def render(x):
+              origin=np.array([x,0.,0.])
+              best=np.full((H,W),18.)
+              rgb=np.broadcast_to([.55,.72,.86],(H,W,3)).copy()
+              def surface(t,valid,color):
+                  nonlocal best,rgb
+                  valid=valid&(t>0)&(t<best)
+                  q=origin+dirs*t[...,None]
+                  checker=((np.floor(q[...,0]*3)+np.floor(q[...,1]*3)+np.floor(q[...,2]*3))%2)*.12
+                  fine=(np.sin(q[...,0]*53)*np.cos(q[...,2]*41)+np.sin(q[...,1]*43))*.018
+                  c=np.clip(np.array(color)[None,None,:]*(.84+checker+fine)[...,None],0,1)
+                  rgb[valid]=c[valid];best[valid]=t[valid]
+              with np.errstate(divide="ignore",invalid="ignore"):
+                  surface(np.full((H,W),10.),np.ones((H,W),bool),[.78,.74,.66])
+                  t=1.3/dirs[...,1];surface(np.where(np.isfinite(t),t,99.),dirs[...,1]>0,[.48,.46,.43])
+                  for lo,hi,c in boxes:
+                      t0=(np.array(lo)-origin)/dirs;t1=(np.array(hi)-origin)/dirs
+                      # Handle rays parallel to slab.
+                      parallel=np.abs(dirs)<1e-12
+                      inside=(origin>=np.array(lo))&(origin<=np.array(hi))
+                      enter=np.where(parallel,np.where(inside,-np.inf,np.inf),np.minimum(t0,t1))
+                      leave=np.where(parallel,np.where(inside,np.inf,-np.inf),np.maximum(t0,t1))
+                      t=enter.max(axis=-1);end=leave.min(axis=-1)
+                      surface(np.where(np.isfinite(t),t,99.),(end>=t)&(end>0),c)
+              return (rgb*255).astype(np.uint8),best.astype(np.float32)
+          frames=p/"source";frames.mkdir()
+          for i,x in enumerate(np.linspace(-.32,.32,5)):
+              im,depth=render(x);Image.fromarray(im).save(frames/f"{i:03}.png");truth.append(depth)
+          subprocess.run(["ffmpeg","-v","error","-y","-framerate","5","-i",str(frames/"%03d.png"),"-c:v","ffv1",str(p/"source.mkv")],check=True)
+          decoded=p/"decoded";decoded.mkdir()
+          subprocess.run(["ffmpeg","-v","error","-y","-i",str(p/"source.mkv"),"-start_number","0",str(decoded/"%03d.png")],check=True)
+          for i in range(5):
+              a=np.asarray(Image.open(decoded/f"{i:03}.png").convert("RGB"))
+              assert np.array_equal(a,np.asarray(Image.open(frames/f"{i:03}.png").convert("RGB")))
+              imgs.append(a)
+          info=model_info("depth-anything/DA3-BASE")
+          assert info.card_data and info.card_data.license=="apache-2.0",str(info.card_data)
+          revision="f4a6c9b3c95e41c82048423d3493a81ec3fa810e"
+          model_dir=pathlib.Path(snapshot_download("depth-anything/DA3-BASE",revision=revision,allow_patterns=["config.json","model.safetensors"]))
+          with (model_dir/"model.safetensors").open("rb") as f: weight_sha=hashlib.file_digest(f,"sha256").hexdigest()
+          model=DepthAnything3.from_pretrained(str(model_dir)).to("cpu").eval()
+          start=time.monotonic()
+          # Heldout video frame index 3 is excluded from reconstruction.
+          train=[0,1,2,4]
+          pred=model.inference([imgs[i] for i in train],process_res=504)
+          elapsed=time.monotonic()-start
+          D=np.asarray(pred.depth,dtype=np.float32);K=np.asarray(pred.intrinsics,dtype=np.float64);E=np.asarray(pred.extrinsics,dtype=np.float64);RGB=np.asarray(pred.processed_images,dtype=np.uint8)
+          assert D.ndim==3 and len(D)==4 and K.shape==(4,3,3) and np.isfinite(K).all() and (K[:,0,0]>0).all() and (K[:,1,1]>0).all()
+          assert E.shape in [(4,3,4),(4,4,4)] and np.isfinite(E).all()
+          if E.shape[1]==3:E=np.concatenate([E,np.broadcast_to([0,0,0,1],(4,1,4))],axis=1)
+          assert np.allclose(np.linalg.det(E[:,:3,:3]),1,atol=.03)
+          valid=np.isfinite(D)&(D>0)
+          assert float(valid.mean())>.99
+          scale=float(np.median(D[valid]));assert scale>0
+          D/=scale;E[:,:3,3]/=scale
+          cams=np.linalg.inv(E)
+          span=float(np.max(np.linalg.norm(cams[:,:3,3]-cams[0,:3,3],axis=1)))
+          assert span>1e-5
+          # Quantify ordinal depth independently; report, rather than certify metric geometry.
+          from scipy.stats import spearmanr
+          correlations=[]
+          for j,i in enumerate(train):
+              gt=np.asarray(Image.fromarray(truth[i]).resize((D.shape[2],D.shape[1]),Image.Resampling.NEAREST))
+              correlations.append(float(spearmanr(D[j][::4,::4].ravel(),gt[::4,::4].ravel()).statistic))
+          # Fuse network depth and network camera poses into actual mesh.
+          volume=o3d.pipelines.integration.ScalableTSDFVolume(voxel_length=.008,sdf_trunc=.064,color_type=o3d.pipelines.integration.TSDFVolumeColorType.RGB8)
+          h,w=D.shape[1:]
+          for i in range(4):
+              depth=D[i].copy();depth[~valid[i]]=0
+              intr=o3d.camera.PinholeCameraIntrinsic(w,h,float(K[i,0,0]),float(K[i,1,1]),float(K[i,0,2]),float(K[i,1,2]))
+              rgbd=o3d.geometry.RGBDImage.create_from_color_and_depth(o3d.geometry.Image(np.ascontiguousarray(RGB[i])),o3d.geometry.Image(np.ascontiguousarray(depth)),depth_scale=1.,depth_trunc=8.,convert_rgb_to_intensity=False)
+              volume.integrate(rgbd,intr,E[i])
+          mesh=volume.extract_triangle_mesh()
+          mesh.remove_degenerate_triangles();mesh.remove_duplicated_triangles();mesh.remove_unreferenced_vertices()
+          if len(mesh.triangles)>100000:mesh=mesh.simplify_quadric_decimation(100000)
+          mesh.compute_vertex_normals()
+          v=np.asarray(mesh.vertices);faces=np.asarray(mesh.triangles);colors=np.asarray(mesh.vertex_colors)
+          assert len(v)>100 and len(faces)>100 and np.isfinite(v).all() and colors.shape==(len(v),3)
+          # OpenCV world convention to Godot camera convention.
+          C=np.diag([1.,-1.,-1.]);v=v@C.T
+          tm=trimesh.Trimesh(vertices=v,faces=faces,vertex_colors=np.column_stack(((np.clip(colors,0,1)*255).astype(np.uint8),np.full(len(v),255,dtype=np.uint8))),process=False)
+          (p/"mesh.glb").write_bytes(tm.export(file_type="glb"))
+          poses=[]
+          for i in range(4):
+              c=cams[i];pos=C@c[:3,3];forward=C@c[:3,2];up=-C@c[:3,1]
+              poses.append({"position":pos.tolist(),"target":(pos+forward).tolist(),"up":up.tolist(),"fov":float(np.degrees(2*np.arctan(h/(2*K[i,1,1]))))})
+          # The excluded source frame's pose is interpolated, not estimated from its pixels.
+          from scipy.spatial.transform import Rotation,Slerp
+          def basis(s):
+              fw=np.array(s["target"])-s["position"];fw/=np.linalg.norm(fw)
+              rr=np.cross(fw,s["up"]);rr/=np.linalg.norm(rr)
+              return np.column_stack([rr,np.cross(rr,fw),-fw])
+          a,b=poses[2],poses[3]
+          mat=Slerp([0,1],Rotation.from_matrix([basis(a),basis(b)]))([.5]).as_matrix()[0]
+          pos=(np.array(a["position"])+b["position"])/2
+          poses.append({"position":pos.tolist(),"target":(pos-mat[:,2]).tolist(),"up":mat[:,1].tolist(),"fov":(a["fov"]+b["fov"])/2})
+          (p/"poses.json").write_text(json.dumps(poses))
+          report={"scope":"synthetic video to estimated depth and pose to fused mesh; no metric or unseen-view fidelity certification","source_video_sha256":hashlib.sha256((p/"source.mkv").read_bytes()).hexdigest(),"model":"DA3-BASE","revision":revision,"weights_sha256":weight_sha,"train_frame_ids":train,"heldout_frame_id":3,"depth_shape":list(D.shape),"positive_fraction":float(valid.mean()),"camera_span_normalized":span,"ordinal_depth_spearman":correlations,"vertices":len(v),"triangles":len(faces),"inference_seconds":elapsed,"mesh_sha256":hashlib.sha256((p/"mesh.glb").read_bytes()).hexdigest()}
+          (p/"depth-receipt.json").write_text(json.dumps(report,indent=2))
+          print("DA3_VIDEO_MESH_RECEIPT "+json.dumps(report),flush=True)
+          PY
+          venv/bin/python reconstruct.py
+      - name: Render real reconstructed mesh with estimated cameras in Godot
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fLsS --retry 2 --max-time 120 https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip -o godot.zip
+          echo "02ec53d1cc7dbb9cc6355393c61b9ab43d1244751a124f10248a4802830788cd  godot.zip" | sha256sum -c
+          unzip -q godot.zip
+          sudo apt-get install -y xvfb xauth libgl1-mesa-dri
+          mkdir -p smoke renders
+          cat > smoke/project.godot <<'EOF'
+          config_version=5
+          [application]
+          config/name="PublicGodotDA3HighRes"
+          [display]
+          window/size/viewport_width=384
+          window/size/viewport_height=256
+          [rendering]
+          renderer/rendering_method="gl_compatibility"
+          EOF
+          cat > smoke/smoke.gd <<'GD'
+          extends SceneTree
+          
+          var count: int = 0
+          func _initialize():
+              call_deferred("_test")
+          func prepare(n: Node):
+              if n is MeshInstance3D and n.mesh != null:
+                  count += 1
+                  var mat = StandardMaterial3D.new()
+                  mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+                  mat.vertex_color_use_as_albedo = true
+                  mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+                  n.material_override = mat
+              for ch in n.get_children():
+                  prepare(ch)
+          func fail(msg: String):
+              printerr("FAIL "+msg)
+              quit(1)
+          func vec(a: Array):
+              return Vector3(a[0],a[1],a[2])
+          func _test():
+              var args = OS.get_cmdline_user_args()
+              root.size = Vector2i(384,256)
+              var doc = GLTFDocument.new()
+              var state = GLTFState.new()
+              if doc.append_from_file(args[0],state) != OK:
+                  fail("GLB")
+                  return
+              var scene = doc.generate_scene(state)
+              if scene == null:
+                  fail("empty scene")
+                  return
+              root.add_child(scene)
+              prepare(scene)
+              if count == 0:
+                  fail("no meshes")
+                  return
+              var env = WorldEnvironment.new()
+              env.environment = Environment.new()
+              env.environment.background_mode = Environment.BG_COLOR
+              env.environment.background_color = Color(0.01,0.01,0.01)
+              root.add_child(env)
+              var camera = Camera3D.new()
+              root.add_child(camera)
+              camera.current = true
+              camera.near = 0.001
+              camera.far = 50
+              var specs = JSON.parse_string(FileAccess.get_file_as_string(args[1]))
+              for i in range(specs.size()):
+                  var s = specs[i]
+                  camera.position = vec(s["position"])
+                  camera.look_at(vec(s["target"]),vec(s["up"]))
+                  camera.fov = s["fov"]
+                  await process_frame
+                  await RenderingServer.frame_post_draw
+                  var im = root.get_texture().get_image()
+                  if im == null or im.is_empty() or im.get_size() != Vector2i(384,256):
+                      fail("framebuffer")
+                      return
+                  var visible = 0
+                  for y in range(0,256,4):
+                      for x in range(0,384,4):
+                          var c = im.get_pixel(x,y)
+                          if max(c.r,max(c.g,c.b))>0.15:
+                              visible += 1
+                  if visible < 300:
+                      fail("Insufficient reconstructed geometry on view "+str(i))
+                      return
+                  if im.save_png(args[2].path_join("%03d.png"%i)) != OK:
+                      fail("PNG")
+                      return
+                  print("PASS DA3 native observed view ",i," visible sample pixels=",visible)
+              print("PASS native DA3 reconstructed mesh render")
+              quit(0)
+          GD
+          timeout 90s xvfb-run -a ./Godot_v4.5.1-stable_linux.x86_64 --path smoke --rendering-method gl_compatibility --audio-driver Dummy --script res://smoke.gd -- "$RUNNER_TEMP/mesh.glb" "$RUNNER_TEMP/poses.json" "$RUNNER_TEMP/renders"
+          cat > qa.py <<'PY'
+          import pathlib,os,json,hashlib
+          import numpy as np
+          from PIL import Image
+          from skimage.metrics import structural_similarity
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])
+          r=json.loads((p/"depth-receipt.json").read_text())
+          rows=[]
+          for j,i in enumerate(r["train_frame_ids"]+[r["heldout_frame_id"]]):
+              f=p/"renders"/f"{j:03}.png"
+              a=np.asarray(Image.open(f).convert("RGB"));b=np.asarray(Image.open(p/"decoded"/f"{i:03}.png").convert("RGB"))
+              score=float(structural_similarity(a,b,channel_axis=2,data_range=255))
+              rows.append({"source_frame":i,"ssim_diagnostic":score,"sha256":hashlib.sha256(f.read_bytes()).hexdigest()})
+          assert len(set(x["sha256"] for x in rows))==len(rows)
+          r["native_frames"]=rows;r["native_render_pass"]=True;r["visual_parity"]=False
+          r["observed_mean_ssim"]=float(np.mean([x["ssim_diagnostic"] for x in rows[:4]]));r["heldout_ssim"]=rows[-1]["ssim_diagnostic"]
+          (p/"depth-receipt.json").write_text(json.dumps(r,indent=2))
+          print("DA3_NATIVE_RECEIPT "+json.dumps(r),flush=True)
+          PY
+          venv/bin/python qa.py
+      - name: Preserve synthetic reconstruction and native evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: godot-da3-highres-synthetic
+          path: |
+            ${{ runner.temp }}/renders/
+            ${{ runner.temp }}/decoded/
+            ${{ runner.temp }}/depth-receipt.json
+            ${{ runner.temp }}/mesh.glb
+            ${{ runner.temp }}/poses.json
+          retention-days: 1
+          if-no-files-found: ignore
