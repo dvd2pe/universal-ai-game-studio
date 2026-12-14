@@ -1,0 +1,34 @@
+name: V5 Spector MCP authorized WebGL QA
+on:
+  push:
+    branches: [qa/modal-auth-preflight-20261214]
+    paths: ['.github/workflows/v5-spector-mcp.yml']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: qa/entity-qa
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Fetch pinned upstream archive and build MCP
+        run: |
+          mkdir -p "$RUNNER_TEMP/spector"
+          curl -fsSL --retry 2 --max-time 120 https://codeload.github.com/BabylonJS/Spector.js/tar.gz/0e8d1fc6d127ed03c1dcc457858682e7de5115d7 | tar xz --strip-components=1 -C "$RUNNER_TEMP/spector"
+          cp qa/entity-qa/spector_v5_qa.mjs "$RUNNER_TEMP/spector/mcp/"
+          cd "$RUNNER_TEMP/spector"
+          npm ci --no-audit --no-fund
+          npm run build:bundle
+          cd mcp
+          npm ci --no-audit --no-fund
+          npm run build
+          npx playwright install --with-deps chromium
+      - name: Actual MCP end-to-end fixture
+        run: |
+          cd "$RUNNER_TEMP/spector/mcp"
+          timeout 100s node spector_v5_qa.mjs
