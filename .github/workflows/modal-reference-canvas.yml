@@ -1,0 +1,96 @@
+name: Modal actual hardware reference video
+on:
+  push:
+    branches: [qa/modal-auth-preflight-20261214]
+    paths: ['.github/workflows/modal-reference-canvas.yml']
+permissions:
+  contents: read
+concurrency:
+  group: modal-gpu-qualification
+  cancel-in-progress: false
+jobs:
+  capture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: qa/entity-qa
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Credit and authorization guard
+        run: |
+          set -e
+          pip install modal==1.7.0 cryptography==45.0.5
+          modal billing summary --for "this month" --json > "$RUNNER_TEMP/modal-billing.json"
+          python - <<'PY'
+          import json,decimal,os
+          d=json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"modal-billing.json")))
+          assert 0<=decimal.Decimal(d["metered_cost"])<25 and decimal.Decimal(d["billed_cost"])==0
+          print("CREDIT_HEADROOM_PASS")
+          PY
+      - name: Capture actual game canvas on NVIDIA Vulkan, encode with NVENC
+        run: |
+          cat > capture_app.py <<'PY'
+          import modal,io,zipfile,json,os
+          from pathlib import Path
+          app=modal.App("game-factory-hardware-reference-capture")
+          image=(modal.Image.from_registry("nvidia/cuda:12.4.1-devel-ubuntu22.04",add_python="3.11")
+           .apt_install("ffmpeg","libvulkan1","vulkan-tools","libegl1","libgl1","libgbm1")
+           .pip_install("playwright==1.51.0")
+           .run_commands("python -m playwright install --with-deps chromium")
+           .pip_install("numpy==1.26.4","opencv-python-headless==4.11.0.86")
+           .add_local_file("qa/entity-qa/capture_canvas_gpu.py","/root/capture_canvas_gpu.py"))
+          @app.function(image=image,gpu="L4",cpu=4,memory=8192,timeout=430,startup_timeout=180,max_containers=1,scaledown_window=2,retries=0)
+          def run():
+           import tempfile
+           from capture_canvas_gpu import capture
+           with tempfile.TemporaryDirectory() as td:
+            p=Path(td);receipt=capture(p)
+            data=io.BytesIO()
+            with zipfile.ZipFile(data,"w",compression=zipfile.ZIP_DEFLATED) as z:
+             for n in ("reference.mp4","report.json","before.png","after.png"):z.write(p/n,n)
+            return receipt,data.getvalue()
+          @app.local_entrypoint()
+          def main():
+           receipt,data=run.remote()
+           Path(os.environ["RUNNER_TEMP"],"reference-private.zip").write_bytes(data)
+           # Report metrics only, not captured footage or private keys.
+           print(json.dumps(receipt),flush=True)
+          PY
+          timeout 680s modal run capture_app.py
+      - name: Seal original video for the requesting client
+        run: |
+          python - <<'PY'
+          import os,json,base64,pathlib
+          from cryptography.hazmat.primitives import serialization,hashes
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])
+          key=serialization.load_pem_public_key("-----BEGIN PUBLIC KEY-----\nMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAt6JnImZR3pjQcttAemhf\nhThWGdHwPhZbeasNZDA61eOnMTGCckVqVLoH/YM//Trgd4K53wWWDO2aKhSmYQXq\n+OOY8wkpf7NYVR4CtmW6PiKf16EXf2gUvk7WCUCMJ1/BMB/cozL5IMimKDQ/SOBW\nVqHSveYti/I0E8g7ZJAQH7+d9mnHz58McQm464N3CGu+r1FTrAvboPyh1BETkwim\nK+65FYBLgzptOr3W01XvfygRioK0cDCjH/mr7qUl63Y3m+T+Llygh5RPH7BB8lVN\nbYxbCltCjYJ6+rm2dCx9KcWPsO8OHE5TBy0AsMfza3ZnrwqwIcEBGRMsLV7LkPzw\nS3oQBHwPmI356qI60NtFoMF+gvlC2OkEtkUunfovtY4H4huI44nVYz6GTeJpD1xl\no7jp9Vwj5w8eXJortMH6XifuAed8kxPORDL2AMdB+tn2DDP6jc+nS/n5daQoXDgB\nO0xyEGMLGUjdaYGKO2S76BGyJxTYfmsE+EAuh6ZbmetPAgMBAAE=\n-----END PUBLIC KEY-----".encode())
+          k=AESGCM.generate_key(bit_length=256);nonce=os.urandom(12)
+          ct=AESGCM(k).encrypt(nonce,(p/"reference-private.zip").read_bytes(),None)
+          wrapped=key.encrypt(k,padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+          enc=lambda x:base64.b64encode(x).decode()
+          out=p/"sealed-reference";out.mkdir()
+          (out/"result.json").write_text(json.dumps(dict(key=enc(wrapped),nonce=enc(nonce),data=enc(ct))))
+          (p/"reference-private.zip").unlink()
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sealed-reference-video
+          path: ${{ runner.temp }}/sealed-reference/result.json
+          retention-days: 1
+      - name: Check actual billed cost
+        if: always()
+        run: |
+          modal billing summary --for "this month" --json > "$RUNNER_TEMP/modal-post.json"
+          python - <<'PY'
+          import json,decimal,os
+          assert decimal.Decimal(json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"modal-post.json")))["billed_cost"])==0
+          print("ZERO_BILLED_COST_POSTCHECK")
+          PY
