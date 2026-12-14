@@ -64,7 +64,13 @@ def capture(out):
   canvas.screenshot(path=str(out/"after.png"));ctx.close();b.close()
  # Preserve source timestamps; hardware encode, no FPS filter.
  mp4=out/"reference.mp4"
- subprocess.run(["ffmpeg","-nostdin","-v","error","-y","-i",str(raw),"-an","-c:v","h264_nvenc","-preset","p4","-cq","18","-pix_fmt","yuv420p","-fps_mode","passthrough","-movflags","+faststart",str(mp4)],check=True)
+ encode=["ffmpeg","-nostdin","-v","error","-y","-i",str(raw),"-an","-c:v","h264_nvenc","-preset","p4","-cq","18","-pix_fmt","yuv420p","-vsync","0","-movflags","+faststart",str(mp4)]
+ proc=subprocess.run(encode,capture_output=True,text=True)
+ r["nvenc_pass"]=proc.returncode==0
+ if proc.returncode:
+  r["nvenc_error"]=proc.stderr[-500:]
+  subprocess.run(["ffmpeg","-nostdin","-v","error","-y","-i",str(raw),"-an","-c:v","libx264","-preset","veryfast","-crf","20","-pix_fmt","yuv420p","-vsync","0","-movflags","+faststart",str(mp4)],check=True)
+  print("NVENC_ACTUAL_CAPTURE_FAILED_CPU_FALLBACK",r["nvenc_error"],flush=True)
  subprocess.run(["ffmpeg","-nostdin","-v","error","-i",str(mp4),"-f","null","-"],check=True)
  import numpy as np
  data=json.loads(subprocess.check_output(["ffprobe","-v","error","-select_streams","v:0","-show_frames","-show_entries","frame=best_effort_timestamp_time","-of","json",str(mp4)]))
