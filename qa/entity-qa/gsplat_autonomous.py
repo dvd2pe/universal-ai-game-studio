@@ -1,0 +1,139 @@
+"""Bounded autonomous diagnostic reconstruction on real frames.
+No original pixels pasted into candidate; only training RGB contributes to learned field.
+Development scores are repeatedly audited, not final unseen test certification."""
+import io,json,time,zipfile,tempfile,hashlib,subprocess
+from pathlib import Path
+import numpy as np
+def run(original,priors,field,poses):
+ import cv2,torch
+ from gsplat import rasterization
+ from scipy.spatial.transform import Rotation
+ from scipy.ndimage import distance_transform_edt,binary_erosion
+ from skimage.metrics import structural_similarity
+ from autonomous_vector_hud import State,render_hud
+ import torch.nn.functional as F
+ start=time.monotonic();torch.manual_seed(42);rng=np.random.default_rng(42);cv2.setNumThreads(1);torch.set_num_threads(2)
+ assert torch.cuda.is_available()
+ a=np.load(io.BytesIO(priors),allow_pickle=False);b=np.load(io.BytesIO(field),allow_pickle=False)
+ ids=a["frame_ids"];D=a["depth"];H,W=D.shape[1:];K=b["K"];E=b["E"];N=24
+ train=[0,3,6,13,16,19];val=9;dev=[i for i in range(N) if i not in train+[val]]
+ assert K.shape==(N,3,3) and E.shape==(N,4,4) and len(poses)==N
+ poses=np.asarray(poses,float);assert poses.shape==(N,4)
+ with tempfile.TemporaryDirectory() as td:
+  p=Path(td)
+  with zipfile.ZipFile(io.BytesIO(original)) as z:
+   rep=json.loads(z.read("report.json"));v=z.read("video/"+rep["video"]["name"])
+  assert hashlib.sha256(v).hexdigest()==rep["video"]["sha256"]=="649b97ac00df3edc5c43475f6aff70e679d9835574c721f7c08db8f18087c1f5"
+  (p/"source.webm").write_bytes(v)
+  subprocess.run(["ffmpeg","-v","error","-ss","234.48","-i",str(p/"source.webm"),"-t","24","-vf","select=not(mod(n\\,25)),crop=960:490:0:0","-vsync","0","-q:v","2",str(p/"%05d.jpg")],check=True)
+  frames=sorted(p.glob("*.jpg"));assert len(frames)==24
+  refs=np.stack([cv2.cvtColor(cv2.resize(cv2.imread(str(f)),(W,H),interpolation=cv2.INTER_AREA),cv2.COLOR_BGR2RGB) for f in frames])
+ masks=np.stack([cv2.resize(m.astype(np.uint8),(W,H),interpolation=cv2.INTER_NEAREST)>0 for m in a["vehicle_masks"]])
+ good=[];hud=np.zeros((H,W),bool);hud[8:64,2:121]=True;hud[8:64,369:489]=True;hud[7:31,205:300]=True;hud[182:238,15:72]=True
+ for m in masks:
+  g=~cv2.dilate(m.astype(np.uint8),np.ones((9,9),np.uint8)).astype(bool)
+  g[:int(H*.23),:int(W*.30)]=False;g[:int(H*.25),int(W*.38):]=False;g[int(H*.70):,:int(W*.20)]=False
+  good.append(g)
+ good=np.stack(good);stat_roi=np.stack([binary_erosion(g,iterations=5) for g in good]);car_roi=np.stack([binary_erosion(m,iterations=5) for m in masks])
+ R=Rotation.from_euler("y",poses[:,3]).as_matrix();yy,xx=np.mgrid[:H,:W];P=[];C=[];S=[]
+ # Construct canonical vehicle from independent training depth/color observations.
+ for i in train:
+  j=int(np.where(ids==i)[0][0]);z=D[j];g=binary_erosion(masks[i],iterations=2)&np.isfinite(z)&(z>.05)&(z<8)
+  xyz=np.c_[(xx[g]+.5-K[i,0,2])*z[g]/K[i,0,0],(yy[g]+.5-K[i,1,2])*z[g]/K[i,1,1],z[g]]
+  world=(xyz-E[i,:3,3])@E[i,:3,:3]
+  P.append((world-poses[i,:3])@R[i]);C.append(refs[i][g]/255.);S.append(z[g]/K[i,0,0])
+ P=np.concatenate(P);C=np.concatenate(C);S=np.concatenate(S)
+ # Reject gross depth outliers in canonical space, retain measured samples.
+ med=np.median(P,axis=0);radius=np.linalg.norm(P-med,axis=1);keep=radius<=np.quantile(radius,.96);P,C,S=P[keep],C[keep],S[keep]
+ cells,ix=np.unique(np.floor(P/.003).astype(np.int32),axis=0,return_inverse=True);cnt=np.bincount(ix)
+ pos=np.stack([np.bincount(ix,weights=P[:,j])/cnt for j in range(3)],1)
+ color=np.stack([np.bincount(ix,weights=C[:,j])/cnt for j in range(3)],1);scale=np.bincount(ix,weights=S)/cnt
+ if len(pos)>40000:
+  sel=rng.choice(len(pos),40000,replace=False);pos,color,scale=pos[sel],color[sel],scale[sel]
+ n=len(pos);assert n>100
+ T=lambda x:torch.as_tensor(x,device="cuda",dtype=torch.float32)
+ param=lambda x:torch.nn.Parameter(T(x).clone())
+ logit=lambda x:torch.logit(T(x).clamp(.015,.985))
+ sm=param(b["means"]);sq=param(b["quats"]);sl=param(np.log(np.maximum(b["scales"],1e-6)));sc=torch.nn.Parameter(logit(b["colors"]));so=torch.nn.Parameter(logit(b["opacity"]))
+ cm=param(pos);cq=param(np.tile([1.,0.,0.,0.],(n,1)));cl=param(np.repeat(np.log(np.clip(scale*1.35,.0008,.025))[:,None],3,1));cc=torch.nn.Parameter(logit(color));co=param(np.full(n,1.5))
+ static=[sm,sq,sl,sc,so];car=[cm,cq,cl,cc,co];allp=static+car
+ sm0=sm.detach().clone();cm0=cm.detach().clone()
+ Kt=T(K);Et=T(E);Rt=T(R);pt=T(poses[:,:3]);target=T(refs)/255
+ staticmask=T(good)[...,None];carmask=T(masks)[...,None]
+ half=T(poses[:,3]/2)
+ def worldquat(i):
+  w,x,y,z=cq.unbind(1);u=torch.cos(half[i]);v=torch.sin(half[i])
+  return torch.stack((u*w-v*y,u*x+v*z,u*y+v*w,u*z-v*x),1)
+ def render(i,onlycar=False):
+  m=cm@Rt[i].T+pt[i];q=worldquat(i)
+  if onlycar: means,quats,ls,colors,opacity=m,q,cl,cc,co
+  else: means,quats,ls,colors,opacity=torch.cat((sm,m)),torch.cat((sq,q)),torch.cat((sl,cl)),torch.cat((sc,cc)),torch.cat((so,co))
+  return rasterization(means,quats,ls.clamp(-8,-2.8).exp(),opacity.sigmoid(),colors.sigmoid(),Et[i:i+1],Kt[i:i+1],W,H,packed=True,render_mode="RGB")
+ def candidate(i):
+  with torch.no_grad(): x,alpha,_=render(i)
+  im=np.round(x[0].clamp(0,1).cpu().numpy()*255).astype(np.uint8);al=alpha[0,:,:,0].cpu().numpy()
+  # Fill only unobserved holes from candidate colors, not source RGB.
+  missing=al<.12
+  if missing.any() and (~missing).any():
+   indices=distance_transform_edt(missing,return_distances=False,return_indices=True);f=cv2.GaussianBlur(im[tuple(indices)],(0,0),2);im[missing]=f[missing]
+  state=State(minute=21*60+35+int((i+1.5)/4.3),hint="brake" if i==0 else "handbrake" if i<18 else "storm",yaw=float(poses[i,3]))
+  return render_hud(im,state)
+ def score(i):
+  im=candidate(i);s,m=structural_similarity(refs[i],im,channel_axis=2,data_range=255,gaussian_weights=True,sigma=1.5,use_sample_covariance=False,full=True);m=m.mean(2)
+  return {"frame":i,"full":float(s),"static":float(m[stat_roi[i]].mean()),"vehicle":float(m[car_roi[i]].mean()),"hud":float(m[hud].mean())}
+ def audit():
+  rows=[score(i) for i in dev];means={k:float(np.mean([r[k] for r in rows])) for k in ("full","static","vehicle","hud")}
+  return {"validation":score(val),"means":means,"rows":rows}
+ def snap():return [v.detach().cpu().clone() for v in allp]
+ def restore(ss):
+  with torch.no_grad():
+   for v,c in zip(allp,ss):v.copy_(c.to("cuda"))
+ # Stage-specific budgets and learning rates, switch after three stalls.
+ stages=[("vehicle_color_shape",False,.001,.025,1.0),("joint_refinement",True,.0005,.015,1.0),("silhouette_and_geometry",True,.001,.01,2.0),("fine_detail",True,.0002,.008,.5)]
+ best=audit();initial=best;winner=snap();history=[];stalls=0;stage=0;round_id=0;steps=0;stop="BUDGET_LIMIT"
+ max_rounds=24;limit_s=270
+ while round_id<max_rounds and time.monotonic()-start<limit_s:
+  if best["means"]["full"]>=.85 and min(r["full"] for r in best["rows"])>=.8:
+   stop="DIAGNOSTIC_TARGET_REACHED";break
+  family,joint,lr,col,sil=stages[stage]
+  restore(winner)
+  for v in static:v.requires_grad_(joint)
+  groups=[{"params":[cm],"lr":lr},{"params":[cl,cq],"lr":.003},{"params":[cc,co],"lr":col}]
+  if joint:groups.extend([{"params":[sm],"lr":.00012},{"params":[sl,sq],"lr":.001},{"params":[sc,so],"lr":.003}])
+  opt=torch.optim.Adam(groups);tic=time.monotonic()
+  for k in range(240):
+   if time.monotonic()-start>=limit_s:break
+   i=train[(round_id*240+k)%len(train)];opt.zero_grad()
+   pred,alpha,_=render(i);rgb=pred[0];g=staticmask[i];c=carmask[i]
+   ph=((rgb-target[i]).abs()*c).sum()/(c.sum()*3).clamp_min(1)
+   ps=((rgb-target[i]).abs()*g).sum()/(g.sum()*3).clamp_min(1)
+   _,va,_=render(i,True);shape=(va[0,:,:,0]-c[:,:,0]).abs().mean()
+   # Masked structural loss, training frames only.
+   x=rgb.permute(2,0,1)[None];y=target[i].permute(2,0,1)[None];avg=lambda z:F.avg_pool2d(z,7,1,3)
+   mx,my=avg(x),avg(y);vx=(avg(x*x)-mx*mx).clamp_min(0);vy=(avg(y*y)-my*my).clamp_min(0);cov=avg(x*y)-mx*my
+   st=((2*mx*my+.0001)*(2*cov+.0009))/((mx.square()+my.square()+.0001)*(vx+vy+.0009))
+   valid=(avg((c+g).clamp(0,1).permute(2,0,1)[None])>.999).float()
+   sloss=((1-st)*valid).sum()/(valid.sum()*3).clamp_min(1)
+   loss=ph+.65*ps+sil*.35*shape+.15*sloss+2*(cm-cm0).square().mean()+10*(sm-sm0).square().mean()
+   assert torch.isfinite(loss);loss.backward();opt.step();steps+=1
+   with torch.no_grad():cm.copy_(cm0+(cm-cm0).clamp(-.05,.05));sm.copy_(sm0+(sm-sm0).clamp(-.02,.02))
+  cur=audit();round_id+=1
+  delta=cur["means"]["full"]-best["means"]["full"];reg=sum(x["full"]<y["full"]-.005 for x,y in zip(cur["rows"],best["rows"]))
+  accepted=delta>1e-5 and cur["validation"]["full"]>=best["validation"]["full"]-.002 and reg==0 and all(cur["means"][k]>=best["means"][k]-.001 for k in ("static","vehicle","hud"))
+  row={"round":round_id,"family":family,"steps_total":steps,"seconds":time.monotonic()-tic,"candidate":cur["means"],"validation_full":cur["validation"]["full"],"delta_against_best":delta,"regressed_frames":reg,"accepted":accepted}
+  if accepted:best=cur;winner=snap();stalls=0
+  else:restore(winner);stalls+=1
+  row["best_full"]=best["means"]["full"];history.append(row);print("AUTONOMOUS_ROUND "+json.dumps(row),flush=True)
+  if stalls>=3:
+   stage+=1;stalls=0
+   if stage>=len(stages):stop="METHODS_EXHAUSTED";break
+  if best["means"]["full"]>=.85 and min(r["full"] for r in best["rows"])>=.8:stop="DIAGNOSTIC_TARGET_REACHED";break
+ restore(winner)
+ result={"scope":"actual CUDA static and canonical dynamic vehicle Gaussian fields with independent vector HUD; 24 sampled frames, 17 repeatedly audited development views, no native or unseen gameplay certification","initial":initial,"best":best,"history":history,"rounds":round_id,"steps":steps,"vehicle_gaussians":n,"static_gaussians":len(sm),"elapsed_s":time.monotonic()-start,"gpu":torch.cuda.get_device_name(0),"stop_reason":stop,"diagnostic_goal_reached":stop=="DIAGNOSTIC_TARGET_REACHED","native_goal_reached":False,"production_promoted":False}
+ out=io.BytesIO()
+ with zipfile.ZipFile(out,"w",compression=zipfile.ZIP_DEFLATED) as z:
+  for i in range(N):
+   ok,png=cv2.imencode(".png",cv2.cvtColor(candidate(i),cv2.COLOR_RGB2BGR));assert ok;z.writestr(f"render-{i:02}.png",png.tobytes())
+  arr=io.BytesIO();np.savez_compressed(arr,**{name:v.detach().cpu().numpy() for name,v in zip(["static_means","static_quats","static_log_scales","static_color_logits","static_opacity_logits","vehicle_means","vehicle_quats","vehicle_log_scales","vehicle_color_logits","vehicle_opacity_logits"],allp)},K=K,E=E,poses=poses)
+  z.writestr("checkpoint.npz",arr.getvalue());z.writestr("report.json",json.dumps(result,indent=2))
+ return result,out.getvalue()
