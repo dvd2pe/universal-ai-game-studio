@@ -1,0 +1,35 @@
+name: Ciclo verde - zero-cost GPU capacity preflight
+on:
+  push:
+    branches: [qa/stack-all-green]
+    paths: ['.github/workflows/stack-zero-cost-preflight.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Read current billing without GPU dispatch
+        run: |
+          set -euo pipefail
+          test -n "$MODAL_TOKEN_ID" && test -n "$MODAL_TOKEN_SECRET"
+          pip -q install modal==1.7.0
+          modal billing summary --for "this month" --json > "$RUNNER_TEMP/modal-billing.json"
+          python - <<'PY'
+          import json,decimal,os
+          p=os.path.join(os.environ['RUNNER_TEMP'],'modal-billing.json')
+          d=json.load(open(p))
+          b=decimal.Decimal(d['billed_cost']); m=decimal.Decimal(d['metered_cost'])
+          print('ZERO_BILLED_COST',b==0)
+          print('BELOW_CONSERVATIVE_25_DOLLAR_METERED_THRESHOLD',0<=m<25)
+          assert b==0 and 0<=m<25
+          PY
+      - name: No automatic GPU start
+        run: echo "Read-only preflight; actual GPU workload still requires verified available credits and bounded resource budget."
