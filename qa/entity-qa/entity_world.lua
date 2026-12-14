@@ -21,8 +21,25 @@ function M.spawn(w,id,kind,p,yaw,opts)
  local e={id=id,kind=kind,p=vec(p.x,p.y,p.z),yaw=wrap(yaw or 0),pitch=0,roll=0,velocity=vec(),state="idle",health=100,speed=0,radius=opts.radius or .3,parts=opts.parts or {},parent=nil,vehicle=nil,occupant=nil,target=nil,route=opts.route or {},waypoint=1,solid=opts.solid or false,half=opts.half,transition=0,animation="idle"}
  w.entities[id]=e;w.ids[#w.ids+1]=id;return e
 end
+local function qmul(a,b)
+ return {x=a.w*b.x+a.x*b.w+a.y*b.z-a.z*b.y,y=a.w*b.y-a.x*b.z+a.y*b.w+a.z*b.x,z=a.w*b.z+a.x*b.y-a.y*b.x+a.z*b.w,w=a.w*b.w-a.x*b.x-a.y*b.y-a.z*b.z}
+end
+function M.orientation(yaw,pitch,roll)
+ local y,x,z=(yaw or 0)/2,(pitch or 0)/2,(roll or 0)/2
+ return qmul(qmul({x=0,y=math.sin(y),z=0,w=math.cos(y)},{x=math.sin(x),y=0,z=0,w=math.cos(x)}),{x=0,y=0,z=math.sin(z),w=math.cos(z)})
+end
+function M.rotate_q(p,q)
+ local t=qmul(qmul(q,{x=p.x,y=p.y,z=p.z,w=0}),{x=-q.x,y=-q.y,z=-q.z,w=q.w})
+ return vec(t.x,t.y,t.z)
+end
+function M.transform(e,part)
+ local q=M.orientation(e.yaw,e.pitch,e.roll)
+ local localq=M.orientation(part.yaw,part.pitch,part.roll)
+ return add(e.p,M.rotate_q(part.p,q)),qmul(q,localq)
+end
 function M.world_part(e,part)
- return add(e.p,rot(part.p,e.yaw)),wrap(e.yaw+(part.yaw or 0))
+ local p,q=M.transform(e,part)
+ return p,wrap(e.yaw+(part.yaw or 0)),q
 end
 local function emit(w,e,event)w.events[#w.events+1]={tick=w.tick,id=e.id,event=event}end
 local function overlap(e,p,o)
