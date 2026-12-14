@@ -27,7 +27,7 @@ jobs:
           curl -fLsS --retry 2 --max-time 240 https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_export_templates.tpz -o templates.tpz
           echo "1998af37f1387684e2c211cdb483daf492fc64dc6b12096bddcdca25b6910c86  templates.tpz" | sha256sum -c
           mkdir -p "$HOME/.local/share/godot/export_templates/4.5.1.stable" game web
-          unzip -j templates.tpz templates/web_release.zip -d "$HOME/.local/share/godot/export_templates/4.5.1.stable"
+          unzip -j templates.tpz templates/web_nothreads_release.zip templates/web_nothreads_debug.zip -d "$HOME/.local/share/godot/export_templates/4.5.1.stable"
           rm templates.tpz
           cat > game/project.godot <<'EOF'
           config_version=5
