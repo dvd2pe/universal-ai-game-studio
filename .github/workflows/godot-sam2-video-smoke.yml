@@ -1,0 +1,158 @@
+name: Godot SAM2 CPU video entity bridge
+on:
+  push:
+    branches: [qa/godot-public-dependency-smoke]
+    paths: [.github/workflows/godot-sam2-video-smoke.yml]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  tracking:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      LIBGL_ALWAYS_SOFTWARE: "1"
+      SAM2_BUILD_CUDA: "0"
+      OMP_NUM_THREADS: "4"
+    steps:
+      - name: Segment original synthetic video frames with official SAM2.1 Tiny weights
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          python3 -m venv venv
+          venv/bin/pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cpu
+          venv/bin/pip install setuptools wheel numpy==1.26.4 pillow==11.3.0
+          curl -fLsS --retry 2 --max-time 120 https://codeload.github.com/facebookresearch/sam2/tar.gz/2b90b9f5ceec907a1c18123530e92e794ad901a4 -o sam2.tar.gz
+          echo "1f2fbfad3ffa38110368abac76c6ef9df9c282a66d5c2807bc94abf4d2fb30f8  sam2.tar.gz" | sha256sum -c
+          mkdir sam2-src
+          tar -xzf sam2.tar.gz -C sam2-src --strip-components=1
+          venv/bin/pip install --no-build-isolation ./sam2-src
+          curl -fLsS --retry 2 --max-time 180 https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt -o sam2.1_hiera_tiny.pt
+          sha256sum sam2.1_hiera_tiny.pt
+          cat > track.py <<'PY'
+          import os, json, pathlib, hashlib, time
+          import numpy as np
+          from PIL import Image, ImageDraw
+          import torch
+          from sam2.build_sam import build_sam2_video_predictor
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])
+          frames=p/"frames";frames.mkdir()
+          truth=[]
+          rng=np.random.default_rng(42)
+          bg=np.empty((240,320,3),np.uint8)
+          bg[:120]=[135,190,228];bg[120:]=[100,103,105]
+          bg=np.clip(bg.astype(np.int16)+rng.integers(-5,6,(240,320,1)),0,255).astype(np.uint8)
+          for i in range(6):
+              x=62+i*16;y=164
+              im=Image.fromarray(bg.copy());d=ImageDraw.Draw(im)
+              d.rectangle((15,65,56,119),fill=(199,182,151));d.rectangle((256,44,305,119),fill=(175,193,166))
+              d.line((0,215,320,215),fill=(230,222,170),width=3)
+              # A single foreground toy car, with exact silhouette for independent QA.
+              mask=Image.new("L",(320,240));m=ImageDraw.Draw(mask)
+              for draw in (m,d):
+                  fill=255 if draw is m else (204,31,37)
+                  draw.rounded_rectangle((x-32,y-15,x+32,y+13),radius=6,fill=fill)
+                  draw.polygon([(x-21,y-15),(x-10,y-29),(x+15,y-29),(x+26,y-15)],fill=fill)
+                  wheel=255 if draw is m else (35,35,38)
+                  draw.ellipse((x-23,y+5,x-8,y+20),fill=wheel)
+                  draw.ellipse((x+10,y+5,x+25,y+20),fill=wheel)
+              im.save(frames/f"{i:05d}.jpg",quality=95)
+              truth.append(np.asarray(mask)>0)
+          torch.set_num_threads(min(4,os.cpu_count() or 1))
+          predictor=build_sam2_video_predictor("configs/sam2.1/sam2.1_hiera_t.yaml",str(p/"sam2.1_hiera_tiny.pt"),device="cpu")
+          start=time.monotonic()
+          rows=[]
+          with torch.inference_mode():
+              state=predictor.init_state(video_path=str(frames),offload_video_to_cpu=True,offload_state_to_cpu=True)
+              predictor.add_new_points_or_box(inference_state=state,frame_idx=0,obj_id=1,box=np.array([28,133,96,185],dtype=np.float32))
+              for idx,ids,masks in predictor.propagate_in_video(state):
+                  assert list(ids)==[1]
+                  a=(masks[0,0]>0).cpu().numpy()
+                  t=truth[idx]
+                  yy,xx=np.where(a);ty,tx=np.where(t)
+                  assert len(xx)>0
+                  iou=float(np.sum(a&t)/np.sum(a|t))
+                  cx=float(xx.mean());cy=float(yy.mean())
+                  err=float(np.hypot(cx-tx.mean(),cy-ty.mean()))
+                  rows.append({"frame":idx,"cx":cx,"cy":cy,"iou":iou,"centroid_error_px":err})
+                  Image.fromarray((a*255).astype(np.uint8)).save(p/f"mask-{idx:03d}.png")
+          assert [x["frame"] for x in rows]==list(range(6))
+          assert min(x["iou"] for x in rows)>=.65 and max(x["centroid_error_px"] for x in rows)<10,rows
+          (p/"track.json").write_text(json.dumps(rows,indent=2))
+          print("SAM2_CPU_TRACK_RECEIPT "+json.dumps({"frames":rows,"seconds":time.monotonic()-start,"checkpoint_sha256":hashlib.file_digest((p/"sam2.1_hiera_tiny.pt").open("rb"),"sha256").hexdigest()}),flush=True)
+          PY
+          venv/bin/python track.py
+      - name: Convert measured tracked positions to actual Godot entities
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fLsS --retry 2 --max-time 120 https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip -o godot.zip
+          echo "02ec53d1cc7dbb9cc6355393c61b9ab43d1244751a124f10248a4802830788cd  godot.zip" | sha256sum -c
+          unzip -q godot.zip
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb xauth libgl1-mesa-dri
+          mkdir -p smoke renders
+          cat > smoke/project.godot <<'EOF'
+          config_version=5
+          [application]
+          config/name="PublicGodotSAM2"
+          [display]
+          window/size/viewport_width=320
+          window/size/viewport_height=240
+          [rendering]
+          renderer/rendering_method="gl_compatibility"
+          EOF
+          cat > smoke/smoke.gd <<'GD'
+          extends SceneTree
+          
+          func _initialize():
+              call_deferred("_test")
+          func _test():
+              var args = OS.get_cmdline_user_args()
+              var specs = JSON.parse_string(FileAccess.get_file_as_string(args[0]))
+              root.size = Vector2i(320,240)
+              var scene = Node3D.new()
+              root.add_child(scene)
+              var cam = Camera3D.new()
+              scene.add_child(cam)
+              cam.position = Vector3(0,0,6)
+              cam.projection = Camera3D.PROJECTION_ORTHOGONAL
+              cam.size = 6.0
+              cam.current = true
+              var cube = MeshInstance3D.new()
+              cube.mesh = BoxMesh.new()
+              cube.scale = Vector3(1.6,0.8,0.2)
+              scene.add_child(cube)
+              var mat = StandardMaterial3D.new()
+              mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+              mat.albedo_color = Color.RED
+              cube.material_override = mat
+              for i in range(specs.size()):
+                  var s = specs[i]
+                  cube.position = Vector3((s["cx"]-160.0)/40.0,(120.0-s["cy"])/40.0,0)
+                  await process_frame
+                  await RenderingServer.frame_post_draw
+                  var im = root.get_texture().get_image()
+                  if im == null or im.is_empty() or im.get_size() != Vector2i(320,240):
+                      quit(1)
+                      return
+                  if im.save_png(args[1].path_join("%03d.png" % i)) != OK:
+                      quit(2)
+                      return
+              quit(0)
+          GD
+          timeout 90s xvfb-run -a ./Godot_v4.5.1-stable_linux.x86_64 --path smoke --rendering-method gl_compatibility --audio-driver Dummy --script res://smoke.gd -- "$RUNNER_TEMP/track.json" "$RUNNER_TEMP/renders"
+          cat > qa.py <<'PY'
+          import json,os,pathlib,numpy as np
+          from PIL import Image
+          p=pathlib.Path(os.environ["RUNNER_TEMP"]);rows=json.loads((p/"track.json").read_text())
+          errors=[]
+          for s in rows:
+              a=np.asarray(Image.open(p/"renders"/f'{s["frame"]:03d}.png').convert("RGB"))
+              yy,xx=np.where((a[:,:,0]>200)&(a[:,:,1]<50)&(a[:,:,2]<50))
+              assert len(xx)>0
+              errors.append(float(np.hypot(xx.mean()-s["cx"],yy.mean()-s["cy"])))
+          assert max(errors)<3,errors
+          print("PASS SAM2 video segmentation -> native Godot entity positions",json.dumps({"frames":len(rows),"max_native_centroid_error_px":max(errors),"min_mask_iou":min(s["iou"] for s in rows)}))
+          PY
+          venv/bin/python qa.py
