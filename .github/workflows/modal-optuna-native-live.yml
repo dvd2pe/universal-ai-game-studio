@@ -184,3 +184,5 @@ jobs:
           assert decimal.Decimal(json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"modal-post.json")))["billed_cost"])==0
           print("ZERO_BILLED_COST_POSTCHECK")
           PY
+
+# Retry with authenticated handoff and coordinate warm-start; 2026-12-14 V4.
