@@ -1,0 +1,60 @@
+name: QA Green Cycle source recovery
+on:
+  push:
+    branches: [qa/geometry-first-adaptive-085]
+    paths: ['.github/workflows/qa-green-cycle-source-probe.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  source-probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install modal==1.7.0
+      - name: Inventory authorized project volumes
+        run: |
+          python - <<'PY'
+          import json,subprocess,time,pathlib,os,modal
+          start=time.monotonic()
+          listing=json.loads(subprocess.check_output(["modal","volume","list","--json"]))
+          if isinstance(listing,dict):listing=listing.get("volumes",[])
+          names=[]
+          for row in listing:
+           name=row.get("Name") or row.get("name")
+           if name and ("gta" in name.lower() or "qa-geometry" in name.lower()):names.append(name)
+          known=("original.zip","priors.npz","field.npz","poses.json","checkpoint.npz","state.json","result-public.pem")
+          results=[]
+          for name in sorted(set(names))[:40]:
+           t=time.monotonic()
+           try:
+            v=modal.Volume.from_name(name,create_if_missing=False)
+            entries=v.listdir("/")
+            found=sorted({str(e.path).strip("/") for e in entries}&set(known))
+            results.append({"volume":name,"found":found,"seconds":time.monotonic()-t})
+           except Exception as e:
+            results.append({"volume":name,"error":type(e).__name__,"seconds":time.monotonic()-t})
+          result={"volumes":results,"seconds":time.monotonic()-start,"complete_input_sets":sum(all(n in r.get("found",[]) for n in known[:4]) for r in results)}
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])/"source-probe.json"
+          p.write_text(json.dumps(result,indent=2));print("GREEN_SOURCE_PROBE",json.dumps(result))
+          PY
+      - name: Record workflow timing
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python qa/entity-qa/workflow_time_benchmark.py --output "$RUNNER_TEMP/workflow-time-benchmark.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: green-cycle-source-probe
+          path: |
+            ${{ runner.temp }}/source-probe.json
+            ${{ runner.temp }}/workflow-time-benchmark.json
+          retention-days: 7
