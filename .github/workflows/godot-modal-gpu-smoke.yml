@@ -39,9 +39,10 @@ jobs:
           import modal
           app=modal.App("video2videogame-godot-native-gpu-qualification")
           image=(modal.Image.from_registry("nvidia/cuda:12.4.1-runtime-ubuntu22.04",add_python="3.11")
-          .apt_install("curl","unzip","xvfb","xauth","libvulkan1","vulkan-tools","libgl1","libx11-6","libxcursor1","libxinerama1","libxi6","libxrandr2","libasound2","libfontconfig1","libgl1-mesa-dri")
+          .apt_install("curl","unzip","xvfb","xauth","libvulkan1","vulkan-tools","libgl1","libx11-6","libxcursor1","libxinerama1","libxi6","libxrandr2","libasound2","libfontconfig1","libgl1-mesa-dri","libegl1","libglx0","libopengl0","libx11-xcb1","libxext6")
+          .env({"NVIDIA_DRIVER_CAPABILITIES":"graphics,compute,utility","NVIDIA_VISIBLE_DEVICES":"all"})
           .run_commands("curl -fsSL --retry 2 --max-time 120 https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip -o /tmp/godot.zip","echo '02ec53d1cc7dbb9cc6355393c61b9ab43d1244751a124f10248a4802830788cd  /tmp/godot.zip' | sha256sum -c","unzip -q /tmp/godot.zip -d /opt/godot && rm /tmp/godot.zip"))
-          @app.function(image=image,gpu="L4",cpu=2,memory=4096,timeout=120,startup_timeout=180,max_containers=1,scaledown_window=2,retries=0)
+          @app.function(image=image,gpu="L4",cpu=2,memory=4096,timeout=150,startup_timeout=180,max_containers=1,scaledown_window=2,retries=0)
           def qualify():
               p=pathlib.Path("/tmp/smoke");p.mkdir(exist_ok=True)
               (p/"project.godot").write_text('config_version=5\n[application]\nconfig/name="GPUFixture"\n[display]\nwindow/size/viewport_width=320\nwindow/size/viewport_height=240\n[rendering]\nrenderer/rendering_method="forward_plus"\n')
@@ -49,14 +50,30 @@ jobs:
               print(subprocess.check_output(["nvidia-smi","--query-gpu=name,driver_version","--format=csv,noheader"],text=True))
               env=os.environ.copy();env.pop("LIBGL_ALWAYS_SOFTWARE",None)
               libs=subprocess.check_output(["ldconfig","-p"],text=True)
-              if "libGLX_nvidia.so.0" in libs and not any("nvidia" in f.name.lower() for d in ["/etc/vulkan/icd.d","/usr/share/vulkan/icd.d"] for f in pathlib.Path(d).glob("*.json")):
-                  icd=p/"nvidia_icd.json"
-                  icd.write_text(json.dumps({"file_format_version":"1.0.0","ICD":{"library_path":"libGLX_nvidia.so.0","api_version":"1.3.0"}}))
-                  env["VK_ICD_FILENAMES"]=str(icd)
-              vk=subprocess.run(["vulkaninfo","--summary"],env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=20)
-              print(vk.stdout[-6000:])
-              if vk.returncode or not re.search(r"deviceName\s*=.*NVIDIA",vk.stdout,re.I):
-                  raise RuntimeError("NVIDIA Vulkan device unavailable; no software fallback certified")
+              print("Provider graphics libraries:", [line.strip() for line in libs.splitlines() if re.search(r"nvidia|libGLX|libEGL",line,re.I)])
+              runtime=p/"xdg";runtime.mkdir(exist_ok=True);runtime.chmod(0o700)
+              env["XDG_RUNTIME_DIR"]=str(runtime)
+              candidates=[("provider_default",dict(env))]
+              for lib in ("libEGL_nvidia.so.0","libGLX_nvidia.so.0"):
+                  if lib not in libs: continue
+                  icd=p/(lib+".json")
+                  icd.write_text(json.dumps({"file_format_version":"1.0.0","ICD":{"library_path":lib,"api_version":"1.3.0"}}))
+                  testenv=dict(env);testenv.pop("VK_DRIVER_FILES",None);testenv["VK_ICD_FILENAMES"]=str(icd)
+                  candidates.append((lib,testenv))
+              selected=None
+              for label,testenv in candidates:
+                  try:
+                      vk=subprocess.run(["xvfb-run","-a","vulkaninfo","--summary"],env=testenv,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=12)
+                  except subprocess.TimeoutExpired:
+                      print("VULKAN_PROBE_TIMEOUT",label)
+                      continue
+                  print("VULKAN_PROBE",label,vk.stdout[-4000:])
+                  if vk.returncode==0 and re.search(r"deviceName\s*=.*NVIDIA",vk.stdout,re.I):
+                      selected=testenv
+                      break
+              if selected is None:
+                  raise RuntimeError("No NVIDIA Vulkan device on provider default, EGL or GLX ICD; no software fallback certified")
+              env=selected
               run=subprocess.run(["xvfb-run","-a","/opt/godot/Godot_v4.5.1-stable_linux.x86_64","--path",str(p),"--rendering-method","forward_plus","--rendering-driver","vulkan","--audio-driver","Dummy","--script","res://smoke.gd"],env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)
               print(run.stdout)
               assert run.returncode==0 and "PASS native Forward+" in run.stdout
