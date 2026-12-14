@@ -1,0 +1,51 @@
+{
+  "scope": "V6 decoded comparison, not native or original-frame benchmark",
+  "baseline_native_historical": {
+    "full": 0.629289,
+    "static": 0.772327,
+    "vehicle": 0.370648,
+    "hud": 0.332941
+  },
+  "source_recovery": {
+    "run": 49404512819,
+    "job_log_span_s": 21,
+    "volume_inventory_s": 1.244210908,
+    "matching_volumes": 1,
+    "complete_input_sets": 0,
+    "sealed_artifacts_present": 3
+  },
+  "cpu": [
+    {
+      "method": "photometric affine and sharpening",
+      "configurations": 15,
+      "elapsed_s": 4.560170854,
+      "baseline": 0.6210441270214592,
+      "result": 0.6210441270214592,
+      "delta": 0,
+      "accepted": false
+    },
+    {
+      "method": "candidate-only HUD seam inpainting",
+      "configurations": 73,
+      "elapsed_s": 18.171799088,
+      "baseline": 0.6210441270214592,
+      "result": 0.6256027320457386,
+      "delta": 0.004558605024279405,
+      "roi_baseline": 0.5507198087010965,
+      "roi_result": 0.604498944466598,
+      "delta_per_minute": 0.01505169081675488,
+      "accepted_diagnostic": true,
+      "params": {
+        "threshold": 18,
+        "radius": 6,
+        "dilate": 1,
+        "method": "telea"
+      },
+      "selection": "6 training, 1 validation, 17 test, historical split"
+    }
+  ],
+  "native_promoted": false,
+  "eta_085": null,
+  "eta_090": null,
+  "blocker": "No complete original input set in enumerated authenticated GTA volumes; encrypted artifacts remain, exact original and decryption material not recovered."
+}
