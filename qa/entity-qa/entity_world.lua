@@ -11,14 +11,14 @@ local function heading(x,z)if z==0 then return x<0 and pi/2 or -pi/2 end;local h
 local function finite(x)return type(x)=="number" and x==x and math.abs(x)<math.huge end
 M.wrap=wrap;M.rotate=rot;M.vec=vec
 function M.new()
- local w={entities={},ids={},tick=0,time=0,events={},acc=0,dt=1/120}
+ local w={entities={},ids={},tick=0,time=0,events={},acc=0,dt=1/120,minute_of_day=21*60+16,clock_scale=1}
  return w
 end
 function M.spawn(w,id,kind,p,yaw,opts)
  assert(type(id)=="string" and not w.entities[id]);opts=opts or {}
  assert(({player=true,npc=true,vehicle=true,landscape=true,prop=true,camera=true,ui=true})[kind])
  assert(finite(p.x) and finite(p.y) and finite(p.z) and finite(yaw or 0))
- local e={id=id,kind=kind,p=vec(p.x,p.y,p.z),yaw=wrap(yaw or 0),pitch=0,roll=0,velocity=vec(),state="idle",health=100,speed=0,radius=opts.radius or .3,parts=opts.parts or {},parent=nil,vehicle=nil,occupant=nil,target=nil,route=opts.route or {},waypoint=1,solid=opts.solid or false,half=opts.half,transition=0,animation="idle"}
+ local e={id=id,kind=kind,p=vec(p.x,p.y,p.z),yaw=wrap(yaw or 0),pitch=0,roll=0,velocity=vec(),state="idle",health=100,speed=0,radius=opts.radius or .3,parts=opts.parts or {},parent=nil,vehicle=nil,occupant=nil,target=nil,route=opts.route or {},waypoint=1,solid=opts.solid or false,half=opts.half,transition=0,animation="idle",ground_y=p.y,vertical_speed=0,grounded=true,jump_latch=false,cash=0,wanted=0,damage=0,collision_count=0}
  w.entities[id]=e;w.ids[#w.ids+1]=id;return e
 end
 local function qmul(a,b)
@@ -51,11 +51,12 @@ local function overlap(e,p,o)
 end
 local function move(w,e,p,ignore)
  for _,id in ipairs(w.ids)do local o=w.entities[id]
-  if o~=e and o.id~=ignore and o.id~=e.occupant and o.solid and overlap(e,p,o)then return false end
+  if o~=e and o.id~=ignore and o.id~=e.occupant and o.solid and overlap(e,p,o)then return false,o end
  end
  e.p=p;return true
 end
 function M.toggle(w,p,vehicle)
+ if not p.grounded or p.health<=0 then return false,"not_available" end
  if p.state=="in_vehicle" then
   local v=w.entities[p.vehicle];if not v or math.abs(v.speed)>.5 then return false,"moving" end
   local target=add(v.p,rot(vec(-1.5,0,0),v.yaw))
@@ -81,26 +82,40 @@ local function pedestrian(w,e,cmd,dt)
  else
   local dx,dz=cmd.x or 0,cmd.z or 0
   local m=math.sqrt(dx*dx+dz*dz)
+  local jump=cmd.jump and not e.jump_latch;e.jump_latch=not not cmd.jump
+  if jump and e.grounded then e.vertical_speed=4.8;e.grounded=false;emit(w,e,"jump_start")end
   if cmd.turn then e.yaw=wrap(e.yaw+cmd.turn*dt)end
   if m>1e-8 then
    e.yaw=heading(dx,dz);local s=cmd.run and 4.5 or 2.5
    e.velocity=vec(dx/m*s,0,dz/m*s);e.state=cmd.run and "run" or "walk"
    if not move(w,e,add(e.p,vec(e.velocity.x*dt,0,e.velocity.z*dt)))then e.velocity=vec();e.state="idle" end
   else e.velocity=vec();e.state="idle" end
+  if not e.grounded then
+   e.vertical_speed=e.vertical_speed-9.81*dt
+   local y=e.p.y+e.vertical_speed*dt
+   if y<=e.ground_y then e.p.y=e.ground_y;e.vertical_speed=0;e.grounded=true;emit(w,e,"land")
+   else e.p.y=y;e.state=e.vertical_speed>0 and "jump" or "fall" end
+  end
  end
  e.animation=e.state
 end
 function M.step(w,commands)
- local dt=w.dt;commands=commands or {};w.tick=w.tick+1;w.time=w.tick*dt
+ local dt=w.dt;commands=commands or {};w.tick=w.tick+1;w.time=w.tick*dt;w.minute_of_day=(w.minute_of_day+dt*w.clock_scale)%1440
  -- Vehicles first, passengers follow same tick.
  for _,id in ipairs(w.ids)do local e=w.entities[id]
   if e.kind=="vehicle" then
    local cmd=commands[id] or (e.occupant and commands[e.occupant]) or {}
    if e.reserved then cmd={}end
    e.speed=clamp((e.speed+(cmd.throttle or 0)*5*dt)*math.exp(-dt*.8),-3,8)
+   if cmd.brake then local sign=e.speed<0 and -1 or 1;e.speed=sign*math.max(0,math.abs(e.speed)-12*dt)end
    e.yaw=wrap(e.yaw+(cmd.steer or 0)*e.speed*.35*dt)
    local v=rot(vec(0,0,-e.speed),e.yaw);e.velocity=v
-   if not move(w,e,add(e.p,vec(v.x*dt,0,v.z*dt)))then e.speed=0;e.velocity=vec()end
+   local ok,other=move(w,e,add(e.p,vec(v.x*dt,0,v.z*dt)))
+   if not ok then
+    local impact=math.abs(e.speed)
+    if impact>.25 then e.collision_count=e.collision_count+1;e.damage=clamp(e.damage+impact*1.5,0,100);e.health=100-e.damage;emit(w,e,"collision:"..other.id) end
+    e.speed=0;e.velocity=vec()
+   end
    e.state=math.abs(e.speed)<.01 and "parked" or e.speed>0 and "forward" or "reverse"
   end
  end
@@ -124,8 +139,19 @@ function M.camera(w,id,target,orbit,pitch,distance,height)
  local c,e=w.entities[id],w.entities[target];assert(c.kind=="camera" and e)
  c.yaw=wrap(e.yaw+orbit);c.pitch=clamp(pitch,-1.4,1.4);c.p=add(e.p,rot(vec(0,height,distance),c.yaw));return c
 end
+function M.reward(w,id,amount)
+ local e=w.entities[id];assert(finite(amount));e.cash=math.max(0,e.cash+math.floor(amount));emit(w,e,"cash_changed")
+end
+function M.set_wanted(w,id,level)
+ local e=w.entities[id];assert(finite(level));e.wanted=clamp(math.floor(level),0,6);emit(w,e,"wanted_changed")
+end
+function M.damage(w,id,amount)
+ local e=w.entities[id];assert(finite(amount) and amount>=0);e.health=clamp(e.health-amount,0,100);emit(w,e,"health_changed")
+end
 function M.hud(w,id)
- local e=w.entities[id];return {health=e.health,mode=e.state,speed=e.vehicle and w.entities[e.vehicle].speed or 0,heading=e.yaw,position=vec(e.p.x,e.p.y,e.p.z),tick=w.tick}
+ local e=w.entities[id];local v=e.vehicle and w.entities[e.vehicle]
+ local minute=math.floor(w.minute_of_day)
+ return {health=e.health,cash=e.cash,wanted=e.wanted,clock=string.format("%02d:%02d",math.floor(minute/60),minute%60),mode=e.state,speed=v and v.speed or 0,vehicle_damage=v and v.damage or 0,heading=e.yaw,position=vec(e.p.x,e.p.y,e.p.z),tick=w.tick}
 end
 function M.snapshot(w)
  local s={tick=w.tick,entities={}}
