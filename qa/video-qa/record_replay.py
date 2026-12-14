@@ -17,7 +17,7 @@ def main():
    opts={'headless':True,'args':['--no-sandbox','--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader']}
    if shutil.which('chromium'):opts['executable_path']=shutil.which('chromium')
    browser=pw.chromium.launch(**opts);ctx=browser.new_context(viewport={'width':960,'height':532},device_scale_factor=1);page=ctx.new_page()
-   page.on('console',lambda m:logs.append(m.text()) if 'ALLEY_' in m.text() or 'QA_' in m.text() or 'ERROR:SCRIPT' in m.text() else None)
+   page.on('console',lambda m:logs.append(m.text) if 'ALLEY_' in m.text or 'QA_' in m.text or 'ERROR:SCRIPT' in m.text else None)
    page.on('pageerror',lambda e:errors.append(str(e)))
    page.goto(f'http://127.0.0.1:{srv.server_port}/index.html',wait_until='load',timeout=60000)
    for _ in range(120):
