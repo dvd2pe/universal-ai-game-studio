@@ -35,8 +35,23 @@ jobs:
           assert gross.is_finite() and billed.is_finite() and gross>=0 and gross<25 and billed==0
           print("AUTH_AND_CREDIT_HEADROOM_PASS; no remote compute allocated")
           PY
-      - uses: actions/upload-artifact@v4
-        with:
-          name: modal-readonly-billing
-          path: billing.json
-          retention-days: 1
+  cleanup_previous_billing_artifact:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Remove earlier billing receipt from public repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import os,urllib.request,urllib.error
+          url="https://api.github.com/repos/"+os.environ["GITHUB_REPOSITORY"]+"/actions/artifacts/16773830859"
+          req=urllib.request.Request(url,method="DELETE",headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"modal-qa-cleanup"})
+          try:
+            with urllib.request.urlopen(req,timeout=15) as r: assert r.status==204
+          except urllib.error.HTTPError as e:
+            if e.code!=404: raise
+          print("PRIVATE_BILLING_RECEIPT_NOT_AVAILABLE")
+          PY
