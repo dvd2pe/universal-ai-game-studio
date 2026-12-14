@@ -1,5 +1,8 @@
 name: CI
 on: [push, pull_request]
+permissions:
+  contents: read
+  actions: read
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -30,3 +33,16 @@ jobs:
           assert "workflow_dispatch:" in w and "branches: [qa/geometry-first-adaptive-085]" in w and "geometry-reuse-launch.txt" in w
           print("GEOMETRY_WIRING_COMPILE_PASS")
           PY
+      - name: Test timing and quality benchmark calculations
+        run: python qa/entity-qa/workflow_time_benchmark.py --self-test
+      - name: Record CI wall-clock benchmark
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python qa/entity-qa/workflow_time_benchmark.py --output "$RUNNER_TEMP/workflow-time-benchmark.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ci-workflow-time-benchmark
+          path: ${{ runner.temp }}/workflow-time-benchmark.json
+          retention-days: 7
