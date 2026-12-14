@@ -4,6 +4,24 @@ from pathlib import Path
 import cv2,numpy as np
 from playwright.sync_api import sync_playwright
 W,H=960,540
+def screen_origin(page,ctx):
+ # Locate the real framebuffer on the X display; never assume browser chrome is absent.
+ session=ctx.new_cdp_session(page);wid=session.send("Browser.getWindowForTarget")["windowId"]
+ session.send("Browser.setWindowBounds",{"windowId":wid,"bounds":{"width":1100,"height":680,"left":0,"top":0}})
+ assert page.evaluate("()=>[innerWidth,innerHeight,devicePixelRatio]")==[960,540,1]
+ page.evaluate("""()=>{for(const [id,pos,col] of [['qa-corner-a','left:0;top:0','#ff00f1'],['qa-corner-b','right:0;bottom:0','#0aff00']]){let e=document.createElement('div');e.id=id;e.style.cssText='position:fixed;z-index:2147483647;width:20px;height:20px;pointer-events:none;'+pos+';background:'+col;document.documentElement.append(e)}}""")
+ page.wait_for_timeout(500)
+ data=subprocess.check_output(["ffmpeg","-nostdin","-v","error","-f","x11grab","-video_size","1280x720","-i",os.environ["DISPLAY"]+"+0,0","-frames:v","1","-pix_fmt","rgb24","-threads","1","-f","rawvideo","pipe:1"])
+ im=np.frombuffer(data,np.uint8).reshape(720,1280,3)
+ corners=[]
+ for rgb in [(255,0,241),(10,255,0)]:
+  yy,xx=np.where((im==rgb).all(axis=2))
+  assert len(xx)==400 and xx.max()-xx.min()==19 and yy.max()-yy.min()==19,"clipped or obscured viewport"
+  corners.append((int(xx.min()),int(yy.min())))
+ x,y=corners[0];assert corners[1]==(x+940,y+520),corners
+ page.evaluate("()=>{document.getElementById('qa-corner-a').remove();document.getElementById('qa-corner-b').remove()}")
+ page.wait_for_timeout(250)
+ return f"{x},{y}"
 def audit(path,seconds,fps,motion=True):
  p=Path(path);q=json.loads(subprocess.check_output(["ffprobe","-v","error","-select_streams","v:0","-show_frames","-show_entries","frame=best_effort_timestamp_time","-of","json",str(p)]))
  pts=np.asarray([float(f["best_effort_timestamp_time"]) for f in q["frames"]],dtype=float)
@@ -24,8 +42,8 @@ def capture(out,seconds,fps,url=None):
  out=Path(out);out.mkdir(parents=True,exist_ok=True)
  video=out/"capture.mkv"
  with sync_playwright() as pw:
-  browser=pw.chromium.launch(headless=False,args=["--kiosk","--no-sandbox","--window-position=0,0","--window-size=960,540","--disable-frame-rate-limit" ] if False else ["--kiosk","--no-sandbox","--window-position=0,0","--window-size=960,540"])
-  ctx=browser.new_context(no_viewport=True);page=ctx.new_page()
+  browser=pw.chromium.launch(headless=False,args=["--no-sandbox","--window-position=0,0","--window-size=1100,680"])
+  ctx=browser.new_context(viewport={"width":960,"height":540},device_scale_factor=1);page=ctx.new_page()
   if url:
    page.goto(url,wait_until="domcontentloaded",timeout=60000)
    # Source readiness and state must be established separately, not by a generic timer.
@@ -34,8 +52,9 @@ def capture(out,seconds,fps,url=None):
   page.wait_for_timeout(1200)
   viewport=page.evaluate("()=>[innerWidth,innerHeight,devicePixelRatio]")
   assert viewport==[W,H,1],viewport
+  origin=screen_origin(page,ctx)
   page.evaluate("()=>{window.ticks=[]}")
-  cmd=["ffmpeg","-nostdin","-v","error","-y","-f","x11grab","-framerate",str(fps),"-video_size",f"{W}x{H}","-draw_mouse","0","-i",os.environ["DISPLAY"]+"+0,0","-t",str(seconds),"-an","-c:v","libx264","-preset","ultrafast","-crf","0","-threads","2","-pix_fmt","yuv444p","-fps_mode","passthrough",str(video)]
+  cmd=["ffmpeg","-nostdin","-v","error","-y","-f","x11grab","-framerate",str(fps),"-video_size",f"{W}x{H}","-draw_mouse","0","-i",os.environ["DISPLAY"]+"+"+origin,"-t",str(seconds),"-an","-c:v","libx264","-preset","ultrafast","-crf","0","-threads","2","-pix_fmt","yuv444p","-fps_mode","passthrough",str(video)]
   proc=subprocess.Popen(cmd,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE);_,err=proc.communicate(timeout=seconds+30)
   assert proc.returncode==0,err.decode()[-500:]
   ticks=page.evaluate("()=>window.ticks");ctx.close();browser.close()
