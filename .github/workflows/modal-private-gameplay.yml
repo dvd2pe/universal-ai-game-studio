@@ -1,0 +1,244 @@
+name: Modal private gameplay and sparse geometry qualification
+on:
+  push:
+    branches: [qa/modal-auth-preflight-20261214]
+    paths: ['.github/workflows/modal-private-gameplay.yml']
+permissions:
+  contents: read
+concurrency:
+  group: modal-private-gameplay
+  cancel-in-progress: false
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Validate credit headroom without exposing billing figures
+        run: |
+          set -e
+          test -n "$MODAL_TOKEN_ID" && test -n "$MODAL_TOKEN_SECRET"
+          pip install modal==1.7.0 cryptography==45.0.5 numpy==1.26.4
+          modal billing summary --for "this month" --json > "$RUNNER_TEMP/modal-billing.json"
+          python - <<'PY'
+          import json,decimal,os
+          d=json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"modal-billing.json")))
+          assert 0<=decimal.Decimal(d["metered_cost"])<25 and decimal.Decimal(d["billed_cost"])==0
+          print("CREDIT_HEADROOM_PASS")
+          PY
+      - name: Generate one-time in-run encryption key
+        run: |
+          python - <<'PY'
+          import os,pathlib
+          from cryptography.hazmat.primitives import serialization
+          from cryptography.hazmat.primitives.asymmetric import rsa
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])
+          key=rsa.generate_private_key(public_exponent=65537,key_size=3072)
+          (p/"handoff-public").mkdir()
+          (p/"handoff-public"/"public.pem").write_bytes(key.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo))
+          f=p/"handoff-private.pem"
+          f.write_bytes(key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption()))
+          f.chmod(0o600)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: handoff-public-key
+          path: ${{ runner.temp }}/handoff-public/public.pem
+          retention-days: 1
+      - name: Receive authenticated encrypted short-lived source handoff
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import os,json,time,base64,hashlib,urllib.request,urllib.error,urllib.parse,pathlib
+          from cryptography.hazmat.primitives import serialization,hashes
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          p=pathlib.Path(os.environ["RUNNER_TEMP"]); rid=os.environ["GITHUB_RUN_ID"]
+          url="https://api.github.com/repos/"+os.environ["GITHUB_REPOSITORY"]+"/contents/qa/modal-handoff/"+rid+".json?ref="+urllib.parse.quote("qa/modal-auth-preflight-20261214",safe="")
+          headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"private-qa-handoff"}
+          deadline=time.monotonic()+240
+          env=None
+          while time.monotonic()<deadline:
+           try:
+            with urllib.request.urlopen(urllib.request.Request(url,headers=headers),timeout=10) as r:
+             env=json.loads(base64.b64decode(json.load(r)["content"]))
+            break
+           except urllib.error.HTTPError as e:
+            if e.code!=404: raise SystemExit("HANDOFF_LOOKUP_FAILED")
+           except Exception:
+            raise SystemExit("HANDOFF_LOOKUP_FAILED")
+           time.sleep(3)
+          if env is None: raise SystemExit("HANDOFF_EXPIRED")
+          try:
+           key=serialization.load_pem_private_key((p/"handoff-private.pem").read_bytes(),password=None)
+           keybytes=key.decrypt(base64.b64decode(env["key"]),padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+           payload=json.loads(AESGCM(keybytes).decrypt(base64.b64decode(env["nonce"]),base64.b64decode(env["data"]),rid.encode()))
+           assert payload["run_id"]==rid and time.time()<payload["expires"]
+           assert set(payload["sources"])=={"frames","sfm"}
+           resultkey=serialization.load_pem_public_key(payload["result_public_key"].encode())
+           assert resultkey.key_size>=3072
+           (p/"result-public.pem").write_text(payload["result_public_key"])
+           private=p/"private-input"; private.mkdir(mode=0o700)
+           for name,src in payload["sources"].items():
+            u=urllib.parse.urlparse(src["url"])
+            assert u.scheme=="https" and u.hostname.endswith(".oaiusercontent.com") and not u.username
+            assert 0<src["max_bytes"]<=35000000
+            with urllib.request.urlopen(urllib.request.Request(src["url"],headers={"User-Agent":"private-qa-source"}),timeout=45) as r:
+             final=urllib.parse.urlparse(r.geturl())
+             assert final.scheme=="https" and final.hostname.endswith(".oaiusercontent.com")
+             data=r.read(src["max_bytes"]+1)
+            assert len(data)<=src["max_bytes"] and hashlib.sha256(data).hexdigest()==src["sha256"]
+            (private/(name+".zip")).write_bytes(data)
+           print("PRIVATE_SOURCES_HASH_VERIFIED")
+          except Exception as e:
+           raise SystemExit("PRIVATE_HANDOFF_REJECTED_"+type(e).__name__)
+          finally:
+           (p/"handoff-private.pem").unlink(missing_ok=True)
+          PY
+      - name: Score six actual checkpoint pairs and triangulate actual sparse tracks on Modal CUDA
+        run: |
+          cat > modal_private_gpu.py <<'PY'
+          import modal,json,os,zipfile,struct,io
+          import numpy as np
+          from pathlib import Path
+          app=modal.App("game-factory-private-gpu-qa")
+          image=modal.Image.from_registry("nvidia/cuda:12.4.1-devel-ubuntu22.04",add_python="3.11").pip_install("numpy==1.26.4","scipy==1.15.3","cupy-cuda12x==13.4.1","pillow==11.3.0")
+          @app.function(image=image,gpu="L4",cpu=2,memory=4096,timeout=100,startup_timeout=180,max_containers=2,scaledown_window=2,retries=0)
+          def score_group(pairs):
+           import time,subprocess
+           import cupy as cp
+           from PIL import Image
+           from scipy.ndimage import gaussian_filter
+           from cupyx.scipy.ndimage import gaussian_filter as cg
+           def g_cpu(z):return gaussian_filter(z,sigma=1.5,radius=5,axes=(0,1))
+           def g_gpu(z):return cg(z,sigma=(1.5,1.5,0),truncate=5/1.5,mode="reflect")
+           def score(a,b,g,xp):
+            u,v=g(a),g(b)
+            va,vb=xp.maximum(0,g(a*a)-u*u),xp.maximum(0,g(b*b)-v*v)
+            cov=g(a*b)-u*v
+            return ((2*u*v+6.5025)*(2*cov+58.5225)/((u*u+v*v+6.5025)*(va+vb+58.5225))).mean(2)
+           rows=[]
+           for i,ra,rb in pairs:
+            a,b=[np.asarray(Image.open(io.BytesIO(s)).convert("RGB"),dtype=np.float64) for s in (ra,rb)]
+            assert a.shape==b.shape==(490,960,3)
+            ct=[];gt=[]
+            ga,gb=cp.asarray(a),cp.asarray(b)
+            score(ga,gb,g_gpu,cp);cp.cuda.Stream.null.synchronize()
+            for _ in range(3):
+             t=time.perf_counter();cpu=score(a,b,g_cpu,np);ct.append(time.perf_counter()-t)
+             t=time.perf_counter();gpu=score(ga,gb,g_gpu,cp);cp.cuda.Stream.null.synchronize();gt.append(time.perf_counter()-t)
+            m=cp.asnumpy(gpu)
+            err=float(np.max(np.abs(cpu-m)));assert err<1e-8
+            vals=np.array([m[y:y+32,x:x+32].mean() for y in range(0,490,32) for x in range(0,960,32)])
+            rows.append(dict(frame=i,ssim=float(m.mean()),red=int((vals<.8).sum()),yellow=int(((vals>=.8)&(vals<.9)).sum()),green=int((vals>=.9).sum()),max_error=err,cpu_seconds=float(np.median(ct)),gpu_seconds=float(np.median(gt)),speedup=float(np.median(ct)/np.median(gt))))
+           return {"device":subprocess.check_output(["nvidia-smi","--query-gpu=name","--format=csv,noheader"],text=True).strip(),"rows":rows}
+          def read_model(z):
+           cams=z.read("models/0/cameras.bin")
+           n,cid,model,w,h,fx,fy,cx,cy=struct.unpack("<QiiQQdddd",cams)
+           assert n==1 and model==1 and fx>0 and fy>0
+           raw=z.read("models/0/images.bin"); n=struct.unpack_from("<Q",raw)[0];off=8;images={}
+           def rotation(q):
+            a,b,c,d=q
+            return np.array([[1-2*(c*c+d*d),2*(b*c-a*d),2*(b*d+a*c)],[2*(b*c+a*d),1-2*(b*b+d*d),2*(c*d-a*b)],[2*(b*d-a*c),2*(c*d+a*b),1-2*(b*b+c*c)]])
+           for _ in range(n):
+            v=struct.unpack_from("<i7di",raw,off);off+=64
+            iid,q,t,cam=v[0],v[1:5],v[5:8],v[8];assert cam==cid
+            off=raw.index(b"\0",off)+1;count=struct.unpack_from("<Q",raw,off)[0];off+=8
+            obs=np.frombuffer(raw,dtype=np.dtype([("x","<f8"),("y","<f8"),("pid","<i8")]),count=count,offset=off);off+=24*count
+            P=np.column_stack([rotation(q),np.asarray(t)])
+            images[iid]=(P,obs)
+           assert off==len(raw)
+           raw=z.read("models/0/points3D.bin");n=struct.unpack_from("<Q",raw)[0];off=8;groups={}
+           for _ in range(n):
+            v=struct.unpack_from("<Q3d3BdQ",raw,off);off+=51
+            pid,xyz,trackn=v[0],v[1:4],v[-1]
+            track=np.frombuffer(raw,dtype="<i4",count=2*trackn,offset=off).reshape(-1,2);off+=8*trackn
+            ps=[];uv=[]
+            for iid,j in track:
+             if int(iid) not in images:continue
+             P,obs=images[int(iid)]
+             if j<0 or j>=len(obs) or int(obs[j]["pid"])!=pid:continue
+             ps.append(P);uv.append([(obs[j]["x"]-cx)/fx,(obs[j]["y"]-cy)/fy])
+            if len(ps)<2:continue
+            inds=np.linspace(0,len(ps)-1,min(8,len(ps)),dtype=int)
+            ps=np.asarray(ps)[inds];uv=np.asarray(uv)[inds]
+            A=np.stack([uv[:,0,None]*ps[:,2]-ps[:,0],uv[:,1,None]*ps[:,2]-ps[:,1]],axis=1).reshape(-1,4)
+            groups.setdefault(len(ps),[]).append((A,ps,uv,np.asarray(xyz)))
+           assert off==len(raw)
+           return {k:[np.stack(items) for items in zip(*v)] for k,v in groups.items()},dict(cameras=len(images),input_points=int(n),fx=fx,fy=fy)
+          @app.function(image=image,gpu="L4",cpu=2,memory=4096,timeout=100,startup_timeout=180,max_containers=1,scaledown_window=2,retries=0)
+          def actual_geometry(groups,meta):
+           import cupy as cp
+           import time,subprocess
+           errors=[]; reproj=[]; ba=[]; valid=0;total=0;passed=0;gpu_s=0;cpu_s=0
+           for k,(A,P,uv,truth) in sorted(groups.items()):
+            total+=len(A)
+            t=time.perf_counter();hc=np.linalg.svd(A,full_matrices=False)[2][:,-1,:];xc=hc[:,:3]/hc[:,3,None];cpu_s+=time.perf_counter()-t
+            ag,pg,ug=cp.asarray(A),cp.asarray(P),cp.asarray(uv)
+            t=time.perf_counter();hg=cp.linalg.svd(ag,full_matrices=False)[2][:,-1,:];xg=hg[:,:3]/hg[:,3,None]
+            h=cp.concatenate([xg,cp.ones((len(A),1))],axis=1)
+            proj=cp.einsum("nkij,nj->nki",pg,h);pred=proj[:,:,:2]/proj[:,:,2:]
+            dist=cp.linalg.norm((pred-ug)*cp.asarray([meta["fx"],meta["fy"]]),axis=2)
+            cp.cuda.Stream.null.synchronize();gpu_s+=time.perf_counter()-t
+            x=cp.asnumpy(xg);d=cp.asnumpy(dist)
+            ok=np.isfinite(x).all(axis=1)&np.isfinite(xc).all(axis=1)&np.isfinite(d).all(axis=1)
+            err=np.max(np.abs(x[ok]-xc[ok])/(1+np.abs(xc[ok])),axis=1)
+            valid+=int(ok.sum());passed+=int((err<1e-7).sum());errors.extend(err.tolist())
+            reproj.extend(d[ok].ravel().tolist());ba.extend(np.linalg.norm(x[ok]-truth[ok],axis=1).tolist())
+           assert total==meta["input_points"] and valid==total and passed/total>=.995
+           return dict(scope="REAL_SPARSE_TRACK_DLT_NOT_DENSE_MESH_OR_METRIC_SCALE",device=subprocess.check_output(["nvidia-smi","--query-gpu=name","--format=csv,noheader"],text=True).strip(),cameras=meta["cameras"],tracks=total,valid=valid,parity_pass=passed,max_relative_cpu_gpu_error=max(errors),median_reprojection_px=float(np.median(reproj)),median_distance_to_bundle_adjusted_points=float(np.median(ba)),cpu_seconds=cpu_s,gpu_seconds=gpu_s)
+          @app.local_entrypoint()
+          def main():
+           p=Path(os.environ["RUNNER_TEMP"]);src=p/"private-input"
+           with zipfile.ZipFile(src/"frames.zip") as z:
+            pairs=[(i,z.read(f"ref-{i}.png"),z.read(f"best/phase-{i}.png")) for i in range(1,7)]
+           with zipfile.ZipFile(src/"sfm.zip") as z:groups,meta=read_model(z)
+           results=list(score_group.map([pairs[:3],pairs[3:]]))
+           rows=sorted([r for result in results for r in result["rows"]],key=lambda r:r["frame"])
+           assert len(rows)==6
+           geom=actual_geometry.remote(groups,meta)
+           out=dict(scope="REAL_PRIVATE_GAMEPLAY_DIAGNOSTIC_AND_SPARSE_RECONSTRUCTION",synchronized=False,rows=rows,mean_ssim=sum(r["ssim"] for r in rows)/6,geometry=geom)
+           (p/"private-result.json").write_text(json.dumps(out))
+           print("PRIVATE_GPU_QUALIFICATION_PASS",flush=True)
+          PY
+          python -m py_compile modal_private_gpu.py
+          timeout 300s modal run modal_private_gpu.py
+      - name: Seal private results for the requesting client
+        run: |
+          python - <<'PY'
+          import os,json,base64,pathlib
+          from cryptography.hazmat.primitives import hashes,serialization
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          p=pathlib.Path(os.environ["RUNNER_TEMP"]);key=serialization.load_pem_public_key((p/"result-public.pem").read_bytes())
+          k=AESGCM.generate_key(bit_length=256);nonce=os.urandom(12)
+          ct=AESGCM(k).encrypt(nonce,(p/"private-result.json").read_bytes(),os.environ["GITHUB_RUN_ID"].encode())
+          wrapped=key.encrypt(k,padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+          enc=lambda x:base64.b64encode(x).decode()
+          out=p/"sealed-result";out.mkdir()
+          (out/"result.json").write_text(json.dumps(dict(key=enc(wrapped),nonce=enc(nonce),data=enc(ct))))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sealed-private-result
+          path: ${{ runner.temp }}/sealed-result/result.json
+          retention-days: 1
+      - name: Recheck billing and delete transient inputs
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/private-input" "$RUNNER_TEMP/private-result.json" "$RUNNER_TEMP/handoff-private.pem" "$RUNNER_TEMP/result-public.pem"
+          if command -v modal >/dev/null; then
+            modal billing summary --for "this month" --json > "$RUNNER_TEMP/modal-post.json"
+            python - <<'PY'
+          import json,decimal,os
+          d=json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"modal-post.json")))
+          assert decimal.Decimal(d["billed_cost"])==0
+          print("ZERO_BILLED_COST_POSTCHECK")
+          PY
+          fi
