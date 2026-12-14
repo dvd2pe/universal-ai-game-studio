@@ -35,6 +35,10 @@ jobs:
           PY
       - name: Test timing and quality benchmark calculations
         run: python qa/entity-qa/workflow_time_benchmark.py --self-test
+      - name: Test candidate-only HUD seam repair
+        run: |
+          pip install numpy==1.26.4 opencv-python-headless==4.11.0.86
+          python qa/entity-qa/hud_seam_repair.py
       - name: Record CI wall-clock benchmark
         if: always()
         env:
