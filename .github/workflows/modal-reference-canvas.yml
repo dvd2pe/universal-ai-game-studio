@@ -96,3 +96,5 @@ jobs:
           PY
 
 # Retry with bounded recording bitrate and measured byte count.
+
+# Retry with FFmpeg version-compatible timestamp preservation and explicit fallback.
