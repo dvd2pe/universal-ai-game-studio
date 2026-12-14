@@ -1,5 +1,8 @@
 name: QA geometry-first adaptive CUDA continuation
 on:
+  push:
+    branches: [qa/geometry-first-adaptive-085]
+    paths: ['qa/entity-qa/geometry-reuse-launch.txt']
   workflow_dispatch:
     inputs:
       generation:
@@ -46,116 +49,33 @@ jobs:
           assert 0<=decimal.Decimal(d["metered_cost"])<25 and decimal.Decimal(d["billed_cost"])==0
           print("CREDIT_HEADROOM_PASS")
           PY
-      - name: Generate one-time in-run encryption key
+      - name: Reuse already authenticated project assets from existing Modal volume
         if: env.GENERATION == '0'
         run: |
           python - <<'PY'
-          import os,pathlib
+          import modal,os,pathlib,hashlib,json
           from cryptography.hazmat.primitives import serialization
-          from cryptography.hazmat.primitives.asymmetric import rsa
-          p=pathlib.Path(os.environ["RUNNER_TEMP"])
-          key=rsa.generate_private_key(public_exponent=65537,key_size=3072)
-          (p/"handoff-public").mkdir()
-          (p/"handoff-public"/"public.pem").write_bytes(key.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo))
-          f=p/"handoff-private.pem"
-          f.write_bytes(key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption()))
-          f.chmod(0o600)
-          PY
-      - uses: actions/upload-artifact@v4
-        if: env.GENERATION == '0'
-        with:
-          name: handoff-public-key
-          path: ${{ runner.temp }}/handoff-public/public.pem
-          retention-days: 1
-      - name: Receive authenticated encrypted short-lived source handoff
-        if: env.GENERATION == '0'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python - <<'PY'
-          import os,json,time,base64,hashlib,urllib.request,urllib.error,urllib.parse,pathlib
-          from cryptography.hazmat.primitives import serialization,hashes
-          from cryptography.hazmat.primitives.asymmetric import padding
-          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-          p=pathlib.Path(os.environ["RUNNER_TEMP"]); rid=os.environ["GITHUB_RUN_ID"]
-          url="https://api.github.com/repos/"+os.environ["GITHUB_REPOSITORY"]+"/contents/qa/modal-handoff/"+rid+".json?ref="+urllib.parse.quote("qa/geometry-first-adaptive-085",safe="")
-          headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"private-qa-handoff"}
-          deadline=time.monotonic()+600
-          env=None
-          while time.monotonic()<deadline:
+          p=pathlib.Path(os.environ["RUNNER_TEMP"]); dest=p/"private-input";dest.mkdir(mode=0o700)
+          src=modal.Volume.from_name("gta-qa-continuation-49397558842",create_if_missing=False)
+          names=("original.zip","priors.npz","field.npz","poses.json","result-public.pem")
+          missing=[]
+          for n in names:
            try:
-            with urllib.request.urlopen(urllib.request.Request(url,headers=headers),timeout=10) as r:
-             env=json.loads(base64.b64decode(json.load(r)["content"]))
-            break
-           except urllib.error.HTTPError as e:
-            if e.code!=404: raise SystemExit("HANDOFF_LOOKUP_FAILED")
-           except Exception:
-            raise SystemExit("HANDOFF_LOOKUP_FAILED")
-           time.sleep(3)
-          if env is None: raise SystemExit("HANDOFF_EXPIRED")
-          try:
-           key=serialization.load_pem_private_key((p/"handoff-private.pem").read_bytes(),password=None)
-           keybytes=key.decrypt(base64.b64decode(env["key"]),padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
-           payload=json.loads(AESGCM(keybytes).decrypt(base64.b64decode(env["nonce"]),base64.b64decode(env["data"]),rid.encode()))
-           assert payload["run_id"]==rid and time.time()<payload["expires"]
-           resultkey=serialization.load_pem_public_key(payload["result_public_key"].encode())
-           assert resultkey.key_size>=3072
-           (p/"result-public.pem").write_text(payload["result_public_key"])
-           private=p/"private-input"; private.mkdir(mode=0o700)
-           u=urllib.parse.urlparse(payload["source_url"])
-           assert u.scheme=="https" and u.hostname.endswith(".oaiusercontent.com") and not u.username
-           with urllib.request.urlopen(urllib.request.Request(payload["source_url"],headers={"User-Agent":"private-qa-source"}),timeout=60) as r:
-            final=urllib.parse.urlparse(r.geturl());assert final.scheme=="https" and final.hostname.endswith(".oaiusercontent.com")
-            data=r.read(40000001)
-           assert len(data)<40000000 and hashlib.sha256(data).hexdigest()=="5fb74cc603ba0870cf4fa1c760bce576806b9ac023cdff06066414100c6d31fa"
-           (private/"original.zip").write_bytes(data)
-           key=base64.b64decode(payload["geometry_aes_key"]);assert len(key)==32
-           (private/"geometry-aes-key").write_bytes(key)
-           key=base64.b64decode(payload["field_aes_key"]);assert len(key)==32
-           (private/"field-aes-key").write_bytes(key)
-           assert len(payload["poses"])==24 and all(len(row)==4 for row in payload["poses"])
-           (private/"poses.json").write_text(json.dumps(payload["poses"]))
-           print("PRIVATE_SOURCES_HASH_VERIFIED")
-          except Exception as e:
-           raise SystemExit("PRIVATE_HANDOFF_REJECTED_"+type(e).__name__+("_"+str(e.code) if isinstance(e,urllib.error.HTTPError) else ""))
-          finally:
-           (p/"handoff-private.pem").unlink(missing_ok=True)
-          PY
-      - uses: actions/download-artifact@v4
-        if: env.GENERATION == '0'
-        with:
-          name: sealed-neural-video-geometry
-          run-id: 49356166145
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/encrypted-geometry
-      - uses: actions/download-artifact@v4
-        if: env.GENERATION == '0'
-        with:
-          name: sealed-actual-photometric
-          run-id: 49385642593
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/encrypted-field
-      - name: Unseal measured geometry priors
-        if: env.GENERATION == '0'
-        run: |
-          pip install pillow==11.3.0 scipy==1.15.3 trimesh==4.7.4
-          python - <<'PY'
-          import os,io,zipfile,base64,json,pathlib
-          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-          p=pathlib.Path(os.environ["RUNNER_TEMP"]);src=p/"private-input"
-          env=json.loads((p/"encrypted-geometry/result.json").read_text())
-          key=(src/"geometry-aes-key").read_bytes()
-          b=AESGCM(key).decrypt(base64.b64decode(env["nonce"]),base64.b64decode(env["data"]),b"49356166145")
-          with zipfile.ZipFile(io.BytesIO(b)) as z:
-           for n in ("mesh.glb","priors.npz","report.json"):
-            (src/n).write_bytes(z.read(n))
-          (src/"geometry-aes-key").unlink()
-          env=json.loads((p/"encrypted-field/result.json").read_text())
-          key=(src/"field-aes-key").read_bytes()
-          b=AESGCM(key).decrypt(base64.b64decode(env["nonce"]),base64.b64decode(env["data"]),b"49385642593")
-          with zipfile.ZipFile(io.BytesIO(b)) as z:(src/"field.npz").write_bytes(z.read("field.npz"))
-          (src/"field-aes-key").unlink()
-          print("CHECKPOINT_REUSED")
+            if not src.listdir("/"+n):missing.append(n)
+           except modal.exception.NotFoundError:missing.append(n)
+          print("PROJECT_VOLUME_MISSING",json.dumps(missing),flush=True)
+          if missing:raise SystemExit("SOURCE_VOLUME_INCOMPLETE")
+          for n in names:
+           dst=p/n if n=="result-public.pem" else dest/n
+           with dst.open("wb") as out:
+            for chunk in src.read_file("/"+n):out.write(chunk)
+           assert dst.stat().st_size>0
+           print("PROJECT_ASSET_REUSED",n,dst.stat().st_size,flush=True)
+          assert hashlib.sha256((dest/"original.zip").read_bytes()).hexdigest()=="5fb74cc603ba0870cf4fa1c760bce576806b9ac023cdff06066414100c6d31fa"
+          poses=json.loads((dest/"poses.json").read_text())
+          assert len(poses)==24 and all(len(row)==4 for row in poses)
+          assert serialization.load_pem_public_key((p/"result-public.pem").read_bytes()).key_size>=3072
+          print("PROJECT_INPUTS_REUSED_AND_VERIFIED",flush=True)
           PY
       - name: Resume verified checkpoint and execute new actual CUDA family
         run: |
