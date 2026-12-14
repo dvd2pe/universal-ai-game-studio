@@ -1,0 +1,93 @@
+name: Modal hardware WebGL and NVENC qualification
+on:
+  push:
+    branches: [qa/modal-auth-preflight-20261214]
+    paths: ['.github/workflows/modal-hardware-render.yml']
+permissions:
+  contents: read
+concurrency:
+  group: modal-gpu-qualification
+  cancel-in-progress: false
+jobs:
+  graphics:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          pip install modal==1.7.0
+          modal billing summary --for "this month" --json > "$RUNNER_TEMP/modal-billing.json"
+          python - <<'PY'
+          import json,decimal,os
+          d=json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"modal-billing.json")))
+          assert 0<=decimal.Decimal(d["metered_cost"])<25 and decimal.Decimal(d["billed_cost"])==0
+          PY
+      - name: Verify actual NVIDIA browser renderer and hardware encoding
+        run: |
+          cat > graphics.py <<'PY'
+          import modal,json
+          from pathlib import Path
+          app=modal.App("game-factory-hardware-render-qualification")
+          image=(modal.Image.from_registry("nvidia/cuda:12.4.1-devel-ubuntu22.04",add_python="3.11")
+           .apt_install("ffmpeg","libvulkan1","vulkan-tools","libegl1","libgl1","libgbm1")
+           .pip_install("playwright==1.51.0")
+           .run_commands("python -m playwright install --with-deps chromium"))
+          @app.function(image=image,gpu="L4",cpu=4,memory=8192,timeout=140,startup_timeout=180,max_containers=1,scaledown_window=2,retries=0)
+          def bench():
+           import subprocess,time,statistics,tempfile,os
+           from playwright.sync_api import sync_playwright
+           def cmd(a,t=15):
+            try:
+             p=subprocess.run(a,capture_output=True,text=True,timeout=t);return dict(code=p.returncode,output=(p.stdout+p.stderr)[-1800:])
+            except Exception as e:return {"error":type(e).__name__}
+           r={"device":cmd(["nvidia-smi","--query-gpu=name","--format=csv,noheader"]),"vulkan":cmd(["vulkaninfo","--summary"]),"graphics_libraries":cmd(["sh","-c","ldconfig -p | grep -E 'lib(EGL|GLX)_nvidia|libnvidia-encode'"]),"browsers":[]}
+           js="""async ()=>{const c=document.createElement('canvas');c.width=960;c.height=540;document.body.append(c);const gl=c.getContext('webgl2',{failIfMajorPerformanceCaveat:true});if(!gl)return {error:'no hardware-qualified WebGL2'};const ext=gl.getExtension('WEBGL_debug_renderer_info');const renderer=ext?gl.getParameter(ext.UNMASKED_RENDERER_WEBGL):gl.getParameter(gl.RENDERER);const vs=gl.createShader(gl.VERTEX_SHADER);gl.shaderSource(vs,'#version 300 es\\nvoid main(){vec2 p=vec2((gl_VertexID==1)?3.:-1.,(gl_VertexID==2)?3.:-1.);gl_Position=vec4(p,0.,1.);}');gl.compileShader(vs);const fs=gl.createShader(gl.FRAGMENT_SHADER);gl.shaderSource(fs,'#version 300 es\\nprecision highp float;uniform float t;out vec4 color;void main(){vec2 p=gl_FragCoord.xy/960.;float s=0.;for(int i=0;i<24;i++){s+=sin(p.x*float(i+1)+t)*cos(p.y*float(i+2)-t);}color=vec4(.5+.5*sin(s),.5+.5*cos(s),fract(t),1.);}');gl.compileShader(fs);const prog=gl.createProgram();gl.attachShader(prog,vs);gl.attachShader(prog,fs);gl.linkProgram(prog);if(!gl.getProgramParameter(prog,gl.LINK_STATUS))return {renderer,error:'shader link'};gl.useProgram(prog);let u=gl.getUniformLocation(prog,'t'),ts=[],pixels=[];return await new Promise(resolve=>{let i=0;function frame(t){ts.push(t);gl.uniform1f(u,i*.017);gl.drawArrays(gl.TRIANGLES,0,3);if(i%30===0){const p=new Uint8Array(4);gl.readPixels(480,270,1,1,gl.RGBA,gl.UNSIGNED_BYTE,p);pixels.push(Array.from(p));}if(++i<180)requestAnimationFrame(frame);else resolve({renderer,ts,pixels,error:gl.getError()});}requestAnimationFrame(frame);});}"""
+           with sync_playwright() as pw:
+            for mode,flags in [("vulkan",["--use-gl=angle","--use-angle=vulkan","--enable-features=Vulkan","--disable-vulkan-surface"]),("egl",["--use-gl=angle","--use-angle=gl"])]:
+             b=None
+             try:
+              b=pw.chromium.launch(headless=True,args=["--no-sandbox","--disable-dev-shm-usage","--enable-gpu","--disable-software-rasterizer",*flags])
+              p=b.new_page(viewport={"width":960,"height":540});p.set_content("<body></body>")
+              q=p.evaluate(js);renderer=q.get("renderer","");ts=q.pop("ts",[])
+              if len(ts)>1:
+               q["render_fps"]=1000*(len(ts)-1)/(ts[-1]-ts[0]);q["p95_gap_ms"]=sorted([b-a for a,b in zip(ts,ts[1:])])[int(.95*(len(ts)-2))]
+              q["mode"]=mode;q["hardware_pass"]="nvidia" in renderer.lower() and not any(x in renderer.lower() for x in ("swiftshader","llvmpipe","software")) and q.get("error")==0 and len({tuple(x) for x in q.get("pixels",[])})>1
+              r["browsers"].append(q)
+              if q["hardware_pass"]:break
+             except Exception as e:r["browsers"].append({"mode":mode,"error":type(e).__name__})
+             finally:
+              if b:b.close()
+           with tempfile.TemporaryDirectory() as td:
+            out=td+"/nvenc.mp4"
+            r["nvenc"]=cmd(["ffmpeg","-v","error","-y","-f","lavfi","-i","testsrc2=size=960x540:rate=60","-t","2","-c:v","h264_nvenc",out],25)
+            if r["nvenc"].get("code")==0:
+             r["nvenc_decode"]=cmd(["ffmpeg","-v","error","-i",out,"-f","null","-"],15)
+           r["webgl_hardware_pass"]=any(x.get("hardware_pass") for x in r["browsers"]);r["nvenc_pass"]=r["nvenc"].get("code")==0 and r.get("nvenc_decode",{}).get("code")==0
+           return r
+          @app.local_entrypoint()
+          def main():
+           r=bench.remote();Path("evidence").mkdir(exist_ok=True);Path("evidence/graphics.json").write_text(json.dumps(r,indent=2));print(json.dumps(r),flush=True)
+           assert r["webgl_hardware_pass"],"NVIDIA hardware WebGL not verified"
+           assert r["nvenc_pass"],"hardware video encoding not verified"
+          PY
+          timeout 540s modal run graphics.py
+      - name: Check billed cost after graphics qualification
+        if: always()
+        run: |
+          modal billing summary --for "this month" --json > "$RUNNER_TEMP/modal-post.json"
+          python - <<'PY'
+          import json,decimal,os
+          assert decimal.Decimal(json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"modal-post.json")))["billed_cost"])==0
+          print("ZERO_BILLED_COST_POSTCHECK")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: modal-graphics-qualification-receipt
+          path: evidence/graphics.json
+          retention-days: 7
