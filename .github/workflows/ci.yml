@@ -11,3 +11,22 @@ jobs:
       - run: pip install -r requirements.txt
       - name: Unit tests
         run: python -m unittest discover -s tests -v
+      - name: Compile geometry-first adaptive worker
+        run: python -m py_compile qa/entity-qa/gsplat_geometry_first_experimental.py qa/entity-qa/autonomous_vector_hud.py
+      - name: Verify isolated worker wiring and adaptive bounds
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import ast
+          p=Path("qa/entity-qa/gsplat_geometry_first_experimental.py")
+          w=Path(".github/workflows/qa-autonomous-queue.yml").read_text()
+          s=p.read_text()
+          ast.parse(s)
+          assert "from gsplat_geometry_first_experimental import run" in w
+          assert "0<=g<=11" in w and "0<=generation<=11" in s
+          assert "method_performance=performance" in s
+          assert 'gsplat_queue_worker' not in w
+          assert 'meets(best,.90)' in s
+          assert "workflow_dispatch:" in w and "  push:" not in w
+          print("GEOMETRY_WIRING_COMPILE_PASS")
+          PY
