@@ -27,6 +27,6 @@ jobs:
           assert "method_performance=performance" in s
           assert 'gsplat_queue_worker' not in w
           assert 'meets(best,.90)' in s
-          assert "workflow_dispatch:" in w and "  push:" not in w
+          assert "workflow_dispatch:" in w and "branches: [qa/geometry-first-adaptive-085]" in w and "geometry-reuse-launch.txt" in w
           print("GEOMETRY_WIRING_COMPILE_PASS")
           PY
