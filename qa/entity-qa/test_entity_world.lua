@@ -39,4 +39,30 @@ for i=0,23 do
 end
 local p3,q3=E.transform({p=E.vec(),yaw=0,pitch=math.pi/2,roll=0},{p=E.vec(0,0,-1)})
 ok(near(p3.y,1) and near(p3.z,0),"pitch")
+local wj=E.new();local jp=E.spawn(wj,"p","player",E.vec(),0)
+local maxy=0
+for i=1,180 do E.step(wj,{p={jump=i<=10,x=.5,z=-1}});maxy=math.max(maxy,jp.p.y)end
+ok(maxy>1 and jp.grounded and near(jp.p.y,0),"jump gravity and landing")
+local starts,lands=0,0
+for _,e in ipairs(wj.events)do if e.event=="jump_start" then starts=starts+1 elseif e.event=="land" then lands=lands+1 end end
+ok(starts==1 and lands==1,"jump event sequence")
+E.reward(wj,"p",125);E.set_wanted(wj,"p",4);E.damage(wj,"p",30)
+local hud=E.hud(wj,"p");ok(hud.cash==125 and hud.wanted==4 and hud.health==70,"live HUD values")
+E.set_wanted(wj,"p",99);E.reward(wj,"p",-200);E.damage(wj,"p",99);hud=E.hud(wj,"p")
+ok(hud.wanted==6 and hud.cash==0 and hud.health==0,"HUD clamped")
+local wb=E.new();local car=E.spawn(wb,"car","vehicle",E.vec(),0,{radius=.7,solid=true})
+for i=1,180 do E.step(wb,{car={throttle=1}})end
+local v0=car.speed;ok(v0>3,"acceleration")
+for i=1,60 do E.step(wb,{car={brake=true}})end
+ok(near(car.speed,0),"brake")
+for i=1,60 do E.step(wb,{car={throttle=-1}})end
+ok(car.speed<0,"reverse")
+local wc=E.new();local c=E.spawn(wc,"car","vehicle",E.vec(),0,{solid=true,radius=.6})
+E.spawn(wc,"barrier","landscape",E.vec(0,0,-4),0,{solid=true,half=E.vec(2,2,.2)})
+for i=1,240 do E.step(wc,{car={throttle=1}})end
+ok(c.p.z>=-3.200001 and c.damage>0 and c.collision_count>0,"impact stop and damage")
+local impact=false;for _,e in ipairs(wc.events)do if e.event=="collision:barrier" then impact=true end end
+ok(impact,"collision event")
+local clock=wj.minute_of_day;wj.clock_scale=60;for i=1,120 do E.step(wj)end
+ok(near(wj.minute_of_day-clock,60),"world clock")
 print("ENTITY_LOGIC_PASS "..n.." assertions")
