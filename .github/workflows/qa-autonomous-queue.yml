@@ -194,4 +194,16 @@ jobs:
           print("TASK_PRIVATE_VOLUME_FILES_REMOVED")
           PY
           fi
+      - name: Record workflow wall time and measured quality even on failure
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python qa/entity-qa/workflow_time_benchmark.py --qa-summary "$RUNNER_TEMP/queue-summary.json" --output "$RUNNER_TEMP/workflow-time-benchmark.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: workflow-time-benchmark
+          path: ${{ runner.temp }}/workflow-time-benchmark.json
+          retention-days: 7
 # Initial four families, then measured gain/minute selection; bounded at 12 generations. No native promotion.
