@@ -1,0 +1,70 @@
+name: Modal V5 gsplat to mesh bridge qualification
+on:
+  push:
+    branches: [qa/modal-auth-preflight-20261214]
+    paths: ['.github/workflows/modal-v5-gsplat-mesh-bridge.yml']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: qa/entity-qa
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify credit guard
+        run: |
+          pip install modal==1.7.0
+          modal billing summary --for "this month" --json > "$RUNNER_TEMP/modal-billing.json"
+          python - <<'PY'
+          import json,decimal,os
+          d=json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"modal-billing.json")))
+          assert 0<=decimal.Decimal(d["metered_cost"])<25 and decimal.Decimal(d["billed_cost"])==0
+          print("CREDIT_HEADROOM_PASS")
+          PY
+      - name: Actual gsplat depth to colored triangle mesh
+        run: |
+          cat > gsplat_app.py <<'PY'
+          import modal,json
+          app=modal.App("game-factory-v5-gsplat-mesh-bridge")
+          image=(modal.Image.from_registry("nvidia/cuda:12.4.1-devel-ubuntu22.04",add_python="3.11")
+           .apt_install("build-essential","ninja-build")
+           .pip_install("torch==2.4.1",index_url="https://download.pytorch.org/whl/cu124")
+           .env({"TORCH_CUDA_ARCH_LIST":"8.9","MAX_JOBS":"2","BUILD_NO_CUDA":"1","TORCH_EXTENSIONS_DIR":"/root/.cache/torch_extensions"})
+           .pip_install("numpy==1.26.4","ninja","jaxtyping","rich","packaging==24.2","gsplat==1.5.3")
+           .run_commands("timeout 480s python -c 'from gsplat.cuda._backend import _C; assert _C is not None'")
+           .apt_install("libgl1","libgomp1","libglib2.0-0")
+           .pip_install("open3d==0.19.0","numpy==1.26.4","opencv-python-headless==4.11.0.86","trimesh==4.7.4")
+           .env({"OMP_NUM_THREADS":"2","OPENBLAS_NUM_THREADS":"2"})
+           .add_local_file("qa/entity-qa/gsplat_mesh_bridge_qa.py","/root/gsplat_mesh_bridge_qa.py"))
+          @app.function(image=image,gpu="L4",cpu=4,memory=8192,timeout=180,startup_timeout=600,max_containers=1,scaledown_window=2,retries=0)
+          def qualify():
+           from gsplat_mesh_bridge_qa import run
+           return run()
+          @app.local_entrypoint()
+          def main():
+           import os,pathlib,hashlib
+           r,b=qualify.remote();p=pathlib.Path(os.environ["RUNNER_TEMP"])/"bridge-result";p.mkdir();(p/"mesh.glb").write_bytes(b);r["glb_sha256"]=hashlib.sha256(b).hexdigest();(p/"report.json").write_text(json.dumps(r,indent=2));print("GSPLAT_MESH_BRIDGE_RECEIPT "+json.dumps(r),flush=True)
+          PY
+          timeout 1000s modal run gsplat_app.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gsplat-mesh-bridge-fixture
+          path: ${{ runner.temp }}/bridge-result
+          retention-days: 1
+      - name: Verify zero billed cost
+        if: always()
+        run: |
+          modal billing summary --for "this month" --json > "$RUNNER_TEMP/modal-post.json"
+          python - <<'PY'
+          import json,decimal,os
+          assert decimal.Decimal(json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"modal-post.json")))["billed_cost"])==0
+          print("ZERO_BILLED_COST_POSTCHECK")
+          PY
