@@ -40,7 +40,7 @@ jobs:
           initial_color=np.array([.2,.65,.65])
           target=mi.render(scene,params,spp=64,seed=5)
           params[key]=mi.Color3f(*map(float,initial_color));params.update()
-          baseline=float(dr.mean(dr.square(mi.render(scene,params,spp=64,seed=7)-target))[0])
+          baseline=float(dr.mean(dr.square(mi.render(scene,params,spp=64,seed=7)-target)).array[0])
           opt=mi.ad.Adam(lr=.04)
           opt[key]=params[key]
           losses=[]
@@ -50,9 +50,9 @@ jobs:
               loss=dr.mean(dr.square(img-target))
               dr.backward(loss);opt.step()
               opt[key]=dr.clip(opt[key],.01,.99)
-              losses.append(float(loss[0]))
+              losses.append(float(loss.array[0]))
           params.update(opt)
-          final=float(dr.mean(dr.square(mi.render(scene,params,spp=64,seed=7)-target))[0])
+          final=float(dr.mean(dr.square(mi.render(scene,params,spp=64,seed=7)-target)).array[0])
           fitted=np.array(params[key]).reshape(-1)
           error=float(np.max(np.abs(fitted-target_color)))
           assert final<baseline*.1 and error<.06, (baseline,final,fitted)
