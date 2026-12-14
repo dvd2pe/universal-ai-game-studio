@@ -1,0 +1,42 @@
+name: Modal authorization and credit preflight (read-only)
+on:
+  push:
+    branches: [qa/modal-auth-preflight-20261214]
+    paths: ['.github/workflows/modal-auth-preflight.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - name: Check existing configured authentication (do not print secrets)
+        shell: bash
+        run: |
+          if [ -z "$MODAL_TOKEN_ID" ] || [ -z "$MODAL_TOKEN_SECRET" ]; then
+            echo "::error::MODAL_AUTH_NOT_CONFIGURED"
+            exit 1
+          fi
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install modal==1.7.0
+      - name: Read current billing; launch no Modal containers
+        run: |
+          modal billing summary --for "this month" --json > billing.json
+          python - <<'PY'
+          import json,decimal
+          d=json.load(open("billing.json"))
+          gross=decimal.Decimal(d["metered_cost"])
+          billed=decimal.Decimal(d["billed_cost"])
+          assert gross.is_finite() and billed.is_finite() and gross>=0 and gross<25 and billed==0
+          print("AUTH_AND_CREDIT_HEADROOM_PASS; no remote compute allocated")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: modal-readonly-billing
+          path: billing.json
+          retention-days: 1
