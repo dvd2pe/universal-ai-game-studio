@@ -1,0 +1,265 @@
+name: Godot HD view dependent surface projection
+on:
+  push:
+    branches: [qa/godot-public-dependency-smoke]
+    paths: [.github/workflows/godot-hd-view-projection.yml]
+  workflow_dispatch:
+permissions:
+  actions: read
+jobs:
+  texture:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      LIBGL_ALWAYS_SOFTWARE: "1"
+      OMP_NUM_THREADS: "4"
+    steps:
+      - name: Fetch immutable synthetic reconstruction and project textures with visibility
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          gh run download 49389041878 -R "$GITHUB_REPOSITORY" -n godot-da3-highres-synthetic -D input
+          python3 -m venv venv
+          venv/bin/pip install numpy==1.26.4 open3d==0.19.0 trimesh==4.7.4 pillow==11.3.0 scipy==1.15.3 scikit-image==0.25.2
+          cat > texture.py <<'PY'
+          import os,json,pathlib,hashlib
+          import numpy as np
+          from PIL import Image
+          import trimesh
+          import open3d as o3d
+          p=pathlib.Path(os.environ["RUNNER_TEMP"]);src=p/"input"
+          r=json.loads((src/"depth-receipt.json").read_text())
+          assert hashlib.sha256((src/"mesh.glb").read_bytes()).hexdigest()==r["mesh_sha256"]
+          poses=json.loads((src/"poses.json").read_text());ids=r["train_frame_ids"]
+          assert ids==[0,1,2,4] and len(poses)==5
+          m=trimesh.load(src/"mesh.glb",force="mesh",process=False)
+          scene=o3d.t.geometry.RaycastingScene()
+          scene.add_triangles(o3d.core.Tensor(np.asarray(m.vertices,dtype=np.float32)),o3d.core.Tensor(np.asarray(m.faces,dtype=np.uint32)))
+          yy,xx=np.mgrid[0:256,0:384];spec=[]
+          for i,s in enumerate(poses[:4]):
+              pos=np.array(s["position"]);fw=np.array(s["target"])-pos;fw/=np.linalg.norm(fw)
+              right=np.cross(fw,np.array(s["up"]));right/=np.linalg.norm(right);up=np.cross(right,fw)
+              f=128/np.tan(np.deg2rad(s["fov"])/2)
+              dirs=fw+(xx[...,None]+.5-192)/f*right-(yy[...,None]+.5-128)/f*up
+              rays=np.concatenate([np.broadcast_to(pos,dirs.shape),dirs],axis=-1).astype(np.float32)
+              depth=scene.cast_rays(o3d.core.Tensor(rays))["t_hit"].numpy()
+              valid=np.isfinite(depth)&(depth>0)&(depth<16)
+              q=np.where(valid,np.rint(np.minimum(depth,16)/16*65534),0).astype(np.uint16)
+              png=np.stack([q//256,q%256,valid.astype(np.uint16)*255],axis=-1).astype(np.uint8)
+              Image.fromarray(png).save(p/f"depth-{i}.png")
+              spec.append({"pos":pos.tolist(),"fw":fw.tolist(),"right":right.tolist(),"up":up.tolist(),"f":float(f),"color":str(src/"decoded"/f"{ids[i]:03}.png"),"depth":str(p/f"depth-{i}.png")})
+          (p/"projectors.json").write_text(json.dumps(spec))
+          (p/"poses.json").write_text(json.dumps(poses))
+          print("PROJECTOR_RECEIPT "+json.dumps({"source_ids":ids,"heldout_id":3,"projectors":len(spec),"geometry_unchanged":True}))
+          PY
+          venv/bin/python texture.py
+      - name: Native render both candidates and heldout view
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fLsS --retry 2 --max-time 120 https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip -o godot.zip
+          echo "02ec53d1cc7dbb9cc6355393c61b9ab43d1244751a124f10248a4802830788cd  godot.zip" | sha256sum -c
+          unzip -q godot.zip
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb xauth libgl1-mesa-dri
+          mkdir -p smoke base candidate
+          cat > smoke/project.godot <<'EOF'
+          config_version=5
+          [application]
+          config/name="PublicGodotHDViewProjection"
+          [display]
+          window/size/viewport_width=384
+          window/size/viewport_height=256
+          [rendering]
+          renderer/rendering_method="gl_compatibility"
+          EOF
+          cat > smoke/projector.gdshader <<'SHADER'
+          shader_type spatial;
+          render_mode unshaded,cull_disabled;
+          varying vec3 wp;
+          uniform sampler2D rgb0 : source_color, filter_linear, repeat_disable;
+          uniform sampler2D dep0 : filter_nearest, repeat_disable;
+          uniform vec3 pos0;
+          uniform vec3 fw0;
+          uniform vec3 right0;
+          uniform vec3 up0;
+          uniform float f0;
+          uniform sampler2D rgb1 : source_color, filter_linear, repeat_disable;
+          uniform sampler2D dep1 : filter_nearest, repeat_disable;
+          uniform vec3 pos1;
+          uniform vec3 fw1;
+          uniform vec3 right1;
+          uniform vec3 up1;
+          uniform float f1;
+          uniform sampler2D rgb2 : source_color, filter_linear, repeat_disable;
+          uniform sampler2D dep2 : filter_nearest, repeat_disable;
+          uniform vec3 pos2;
+          uniform vec3 fw2;
+          uniform vec3 right2;
+          uniform vec3 up2;
+          uniform float f2;
+          uniform sampler2D rgb3 : source_color, filter_linear, repeat_disable;
+          uniform sampler2D dep3 : filter_nearest, repeat_disable;
+          uniform vec3 pos3;
+          uniform vec3 fw3;
+          uniform vec3 right3;
+          uniform vec3 up3;
+          uniform float f3;
+          void vertex(){ wp=(MODEL_MATRIX*vec4(VERTEX,1.0)).xyz; }
+          vec4 project_color(vec3 p,vec3 fw,vec3 rr,vec3 up,float f,sampler2D rgb,sampler2D dep) {
+              vec3 d=wp-p;
+              float z=dot(d,fw);
+              if(z<=0.001){return vec4(0.0);}
+              vec2 uv=vec2(0.5+f*dot(d,rr)/(384.0*z),0.5-f*dot(d,up)/(256.0*z));
+              if(any(lessThan(uv,vec2(0.001)))||any(greaterThan(uv,vec2(0.999)))){return vec4(0.0);}
+              vec3 dz=texture(dep,uv).rgb;
+              float depth=(round(dz.r*255.0)*256.0+round(dz.g*255.0))/65534.0*16.0;
+              if(dz.b<0.5||abs(z-depth)>max(0.025,0.035*z)){return vec4(0.0);}
+              float weight=1.0/(0.00001+pow(length(CAMERA_POSITION_WORLD-p),3.0));
+              return vec4(texture(rgb,uv).rgb*weight,weight);
+          }
+          void fragment(){
+              vec4 sum=vec4(0.0);
+              sum+=project_color(pos0,fw0,right0,up0,f0,rgb0,dep0);
+              sum+=project_color(pos1,fw1,right1,up1,f1,rgb1,dep1);
+              sum+=project_color(pos2,fw2,right2,up2,f2,rgb2,dep2);
+              sum+=project_color(pos3,fw3,right3,up3,f3,rgb3,dep3);
+              ALBEDO=sum.a>0.0?sum.rgb/sum.a:COLOR.rgb;
+          }
+          SHADER
+          cat > smoke/smoke.gd <<'GD'
+          extends SceneTree
+          var count: int = 0
+          var projector: ShaderMaterial
+          func _initialize():
+              call_deferred("_test")
+          func prepare(n: Node):
+              if n is MeshInstance3D and n.mesh != null:
+                  count += 1
+                  for i in range(n.mesh.get_surface_count()):
+                      var old = n.mesh.surface_get_material(i)
+                      var mat: StandardMaterial3D
+                      if old is StandardMaterial3D:
+                          mat = old.duplicate()
+                      else:
+                          mat = StandardMaterial3D.new()
+                      mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+                      mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+                      mat.vertex_color_use_as_albedo = mat.albedo_texture == null
+                      if mat.albedo_texture != null:
+                          mat.albedo_color = Color.WHITE
+                      if projector != null:
+                          n.set_surface_override_material(i,projector)
+                      else:
+                          n.set_surface_override_material(i,mat)
+              for ch in n.get_children():
+                  prepare(ch)
+          func vec(a: Array):
+              return Vector3(a[0],a[1],a[2])
+          func fail(msg: String):
+              printerr("FAIL "+msg)
+              quit(1)
+          func _test():
+              var args = OS.get_cmdline_user_args()
+              root.size = Vector2i(384,256)
+              var doc = GLTFDocument.new()
+              var state = GLTFState.new()
+              if doc.append_from_file(args[0],state)!=OK:
+                  fail("GLB")
+                  return
+              var scene=doc.generate_scene(state)
+              if scene==null:
+                  fail("scene")
+                  return
+              root.add_child(scene)
+              if args.size()>3:
+                  projector=ShaderMaterial.new()
+                  projector.shader=load("res://projector.gdshader")
+                  var configs=JSON.parse_string(FileAccess.get_file_as_string(args[3]))
+                  for i in range(configs.size()):
+                      var c=configs[i]
+                      for k in ["pos","fw","right","up"]:
+                          projector.set_shader_parameter(k+str(i),vec(c[k]))
+                      projector.set_shader_parameter("f"+str(i),float(c["f"]))
+                      projector.set_shader_parameter("rgb"+str(i),ImageTexture.create_from_image(Image.load_from_file(c["color"])))
+                      projector.set_shader_parameter("dep"+str(i),ImageTexture.create_from_image(Image.load_from_file(c["depth"])))
+              prepare(scene)
+              if count==0:
+                  fail("mesh")
+                  return
+              var env=WorldEnvironment.new()
+              env.environment=Environment.new()
+              env.environment.background_mode=Environment.BG_COLOR
+              env.environment.background_color=Color(0.01,0.01,0.01)
+              root.add_child(env)
+              var cam=Camera3D.new()
+              root.add_child(cam)
+              cam.current=true
+              cam.near=0.001
+              cam.far=50
+              var specs=JSON.parse_string(FileAccess.get_file_as_string(args[1]))
+              for i in range(specs.size()):
+                  var s=specs[i]
+                  cam.position=vec(s["position"])
+                  cam.look_at(vec(s["target"]),vec(s["up"]))
+                  cam.fov=s["fov"]
+                  await process_frame
+                  await RenderingServer.frame_post_draw
+                  var im=root.get_texture().get_image()
+                  if im==null or im.is_empty() or im.get_size()!=Vector2i(384,256):
+                      fail("frame")
+                      return
+                  if im.save_png(args[2].path_join("%03d.png"%i))!=OK:
+                      fail("save")
+                      return
+              quit(0)
+          GD
+          timeout 90s xvfb-run -a ./Godot_v4.5.1-stable_linux.x86_64 --path smoke --rendering-method gl_compatibility --audio-driver Dummy --script res://smoke.gd -- "$RUNNER_TEMP/input/mesh.glb" "$RUNNER_TEMP/poses.json" "$RUNNER_TEMP/base"
+          timeout 90s xvfb-run -a ./Godot_v4.5.1-stable_linux.x86_64 --path smoke --rendering-method gl_compatibility --audio-driver Dummy --script res://smoke.gd -- "$RUNNER_TEMP/input/mesh.glb" "$RUNNER_TEMP/poses.json" "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/projectors.json"
+          cat > qa.py <<'PY'
+          import os,pathlib,json,hashlib
+          import numpy as np
+          from PIL import Image,ImageDraw
+          from skimage.metrics import structural_similarity
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])
+          ids=[0,1,2,4,3];rows=[];before=[];after=[]
+          sheet=Image.new("RGB",(1152,5*280),"white");draw=ImageDraw.Draw(sheet)
+          for j,i in enumerate(ids):
+              ref=Image.open(p/"input"/"decoded"/f"{i:03}.png").convert("RGB")
+              base=Image.open(p/"base"/f"{j:03}.png").convert("RGB")
+              candidate=Image.open(p/"candidate"/f"{j:03}.png").convert("RGB")
+              r=np.asarray(ref)
+              def score(im):
+                  s,m=structural_similarity(r,np.asarray(im),channel_axis=2,data_range=255,full=True)
+                  m=m.mean(2)
+                  return float(s),np.array([m[y:y+32,x:x+32].mean() for y in range(0,256,32) for x in range(0,384,32)])
+              a,x=score(base);b,y=score(candidate);before.extend(x);after.extend(y)
+              rows.append({"frame":i,"heldout":i==3,"before":a,"after":b,"delta":b-a})
+              draw.text((3,j*280+4),f"Reference {i}"+(" HOLDOUT" if i==3 else ""),fill="black")
+              draw.text((387,j*280+4),f"Baseline {a:.4f}",fill="black")
+              draw.text((771,j*280+4),f"Projective {b:.4f}",fill="black")
+              for k,im in enumerate([ref,base,candidate]):sheet.paste(im,(k*384,j*280+24))
+          before=np.array(before);after=np.array(after)
+          def dist(a):return {"red":int((a<.8).sum()),"yellow":int(((a>=.8)&(a<.9)).sum()),"green":int((a>=.9).sum()),"above_095":int((a>=.95).sum())}
+          a=np.mean([x["before"] for x in rows[:4]]);b=np.mean([x["after"] for x in rows[:4]])
+          # No change to production baseline; accept only if observed and independent holdout improve, with no meaningful regional regressions.
+          reg=int((after<before-.01).sum())
+          receipt={"rows":rows,"observed_before":float(a),"observed_after":float(b),"regions_before":dist(before),"regions_after":dist(after),"regional_regressions_gt_001":reg,"promotion_allowed":bool(b>a and rows[-1]["delta"]>=0 and reg==0),"scope":"synthetic mesh surface projection using depth-tested source views; interpolated holdout camera; excluded pixels never sampled"}
+          sheet.save(p/"comparison.png")
+          (p/"texture-qa.json").write_text(json.dumps(receipt,indent=2))
+          print("NATIVE_TEXTURE_QA "+json.dumps(receipt),flush=True)
+          PY
+          venv/bin/python qa.py
+      - name: Preserve independent QA evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: godot-hd-view-projection
+          path: |
+            ${{ runner.temp }}/comparison.png
+            ${{ runner.temp }}/texture-qa.json
+            ${{ runner.temp }}/projectors.json
+          retention-days: 1
+          if-no-files-found: ignore
