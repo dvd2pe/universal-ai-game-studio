@@ -38,7 +38,7 @@ jobs:
            .apt_install("build-essential","ninja-build")
            .pip_install("torch==2.4.1",index_url="https://download.pytorch.org/whl/cu124")
            .env({"TORCH_CUDA_ARCH_LIST":"8.9","MAX_JOBS":"2","BUILD_NO_CUDA":"1","TORCH_EXTENSIONS_DIR":"/root/.cache/torch_extensions"})
-           .pip_install("numpy==1.26.4","ninja","jaxtyping","rich","gsplat==1.5.3")
+           .pip_install("numpy==1.26.4","ninja","jaxtyping","rich","packaging==24.2","gsplat==1.5.3")
            .run_commands("timeout 480s python -c 'from gsplat.cuda._backend import _C; assert _C is not None'")
            .add_local_file("qa/entity-qa/gsplat_v5_qa.py","/root/gsplat_v5_qa.py"))
           @app.function(image=image,gpu="L4",cpu=2,memory=4096,timeout=120,startup_timeout=600,max_containers=1,scaledown_window=2,retries=0)
@@ -62,3 +62,5 @@ jobs:
 # Retry with Python-3.10-compatible Modal SDK for official gsplat wheel.
 
 # CPU image-build compilation for supported Python 3.11; no GPU compilation time.
+
+# Fix missing packaging dependency detected in actual Python 3.11 build.
