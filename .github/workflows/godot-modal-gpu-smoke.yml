@@ -1,0 +1,84 @@
+name: Godot native GPU Forward Plus bounded qualification
+on:
+  push:
+    branches: [qa/godot-public-dependency-smoke]
+    paths: [.github/workflows/godot-modal-gpu-smoke.yml]
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: godot-native-gpu-qualification
+  cancel-in-progress: false
+jobs:
+  gpu:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - name: Require existing free-credit headroom before starting GPU
+        run: |
+          set -euo pipefail
+          test -n "$MODAL_TOKEN_ID" && test -n "$MODAL_TOKEN_SECRET"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install modal==1.7.0
+          "$RUNNER_TEMP/venv/bin/modal" billing summary --for "this month" --json > "$RUNNER_TEMP/modal-billing.json"
+          python3 - <<'PY'
+          import json,decimal,os
+          d=json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"modal-billing.json")))
+          assert 0<=decimal.Decimal(d["metered_cost"])<20 and decimal.Decimal(d["billed_cost"])==0, "FREE_CREDIT_GUARD_BLOCKED"
+          print("CREDIT_HEADROOM_PASS: conservative 20 USD metered threshold")
+          PY
+      - name: Test actual NVIDIA Vulkan rendering (single bounded GPU function)
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          cat > gpu.py <<'PY'
+          import os, subprocess, json, pathlib, hashlib, re
+          import modal
+          app=modal.App("video2videogame-godot-native-gpu-qualification")
+          image=(modal.Image.from_registry("nvidia/cuda:12.4.1-runtime-ubuntu22.04",add_python="3.11")
+          .apt_install("curl","unzip","xvfb","xauth","libvulkan1","vulkan-tools","libgl1","libx11-6","libxcursor1","libxinerama1","libxi6","libxrandr2","libasound2","libfontconfig1","libgl1-mesa-dri")
+          .run_commands("curl -fsSL --retry 2 --max-time 120 https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip -o /tmp/godot.zip","echo '02ec53d1cc7dbb9cc6355393c61b9ab43d1244751a124f10248a4802830788cd  /tmp/godot.zip' | sha256sum -c","unzip -q /tmp/godot.zip -d /opt/godot && rm /tmp/godot.zip"))
+          @app.function(image=image,gpu="L4",cpu=2,memory=4096,timeout=120,startup_timeout=180,max_containers=1,scaledown_window=2,retries=0)
+          def qualify():
+              p=pathlib.Path("/tmp/smoke");p.mkdir(exist_ok=True)
+              (p/"project.godot").write_text('config_version=5\n[application]\nconfig/name="GPUFixture"\n[display]\nwindow/size/viewport_width=320\nwindow/size/viewport_height=240\n[rendering]\nrenderer/rendering_method="forward_plus"\n')
+              (p/"smoke.gd").write_text("extends SceneTree\nfunc _initialize():\n    call_deferred(\"_test\")\nfunc _test():\n    root.size = Vector2i(320,240)\n    var scene = Node3D.new()\n    root.add_child(scene)\n    var camera = Camera3D.new()\n    scene.add_child(camera)\n    camera.position = Vector3(0,0,4)\n    camera.current = true\n    var cube = MeshInstance3D.new()\n    cube.mesh = BoxMesh.new()\n    var mat = StandardMaterial3D.new()\n    mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED\n    mat.albedo_color = Color.RED\n    cube.material_override = mat\n    scene.add_child(cube)\n    await process_frame\n    await RenderingServer.frame_post_draw\n    var a = root.get_texture().get_image()\n    var c = a.get_pixel(160,120)\n    if a.is_empty() or a.get_size() != Vector2i(320,240) or c.r<0.6 or c.g>0.3:\n        quit(1)\n        return\n    cube.position.x = 1.0\n    await process_frame\n    await RenderingServer.frame_post_draw\n    var b = root.get_texture().get_image()\n    if b.is_empty() or a.get_data() == b.get_data():\n        quit(2)\n        return\n    if a.save_png(\"/tmp/godot-a.png\") != OK or b.save_png(\"/tmp/godot-b.png\") != OK:\n        quit(3)\n        return\n    print(\"PASS native Forward+ framebuffer and movement\")\n    quit(0)\n")
+              print(subprocess.check_output(["nvidia-smi","--query-gpu=name,driver_version","--format=csv,noheader"],text=True))
+              env=os.environ.copy();env.pop("LIBGL_ALWAYS_SOFTWARE",None)
+              libs=subprocess.check_output(["ldconfig","-p"],text=True)
+              if "libGLX_nvidia.so.0" in libs and not any("nvidia" in f.name.lower() for d in ["/etc/vulkan/icd.d","/usr/share/vulkan/icd.d"] for f in pathlib.Path(d).glob("*.json")):
+                  icd=p/"nvidia_icd.json"
+                  icd.write_text(json.dumps({"file_format_version":"1.0.0","ICD":{"library_path":"libGLX_nvidia.so.0","api_version":"1.3.0"}}))
+                  env["VK_ICD_FILENAMES"]=str(icd)
+              vk=subprocess.run(["vulkaninfo","--summary"],env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=20)
+              print(vk.stdout[-6000:])
+              if vk.returncode or not re.search(r"deviceName\s*=.*NVIDIA",vk.stdout,re.I):
+                  raise RuntimeError("NVIDIA Vulkan device unavailable; no software fallback certified")
+              run=subprocess.run(["xvfb-run","-a","/opt/godot/Godot_v4.5.1-stable_linux.x86_64","--path",str(p),"--rendering-method","forward_plus","--rendering-driver","vulkan","--audio-driver","Dummy","--script","res://smoke.gd"],env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)
+              print(run.stdout)
+              assert run.returncode==0 and "PASS native Forward+" in run.stdout
+              assert re.search(r"Vulkan.*(?:Forward\+|Forward Plus).*NVIDIA",run.stdout,re.I), "GPU renderer not identified"
+              assert not re.search(r"Using Device:.*(?:llvmpipe|lavapipe|SwiftShader)",run.stdout,re.I)
+              hashes=[hashlib.sha256(pathlib.Path(f"/tmp/godot-{x}.png").read_bytes()).hexdigest() for x in ["a","b"]]
+              assert len(set(hashes))==2
+              return {"scope":"synthetic native Vulkan GPU rendering","gpu":"NVIDIA L4","frames":2,"sha256":hashes}
+          @app.local_entrypoint()
+          def main():
+              print("GODOT_GPU_RECEIPT "+json.dumps(qualify.remote()),flush=True)
+          PY
+          timeout 420s "$RUNNER_TEMP/venv/bin/modal" run gpu.py
+      - name: Verify zero billed cost
+        if: always()
+        run: |
+          set -euo pipefail
+          if [[ -x "$RUNNER_TEMP/venv/bin/modal" ]]; then
+            "$RUNNER_TEMP/venv/bin/modal" billing summary --for "this month" --json > "$RUNNER_TEMP/modal-post.json"
+            python3 - <<'PY'
+          import json,decimal,os
+          assert decimal.Decimal(json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"modal-post.json")))["billed_cost"])==0
+          print("ZERO_BILLED_COST_POSTCHECK")
+          PY
+          fi
