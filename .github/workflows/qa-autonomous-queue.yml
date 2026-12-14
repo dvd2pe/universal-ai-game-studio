@@ -1,4 +1,4 @@
-name: QA autonomous continuation probe
+name: QA actual autonomous CUDA continuation
 on:
   push:
     branches: [qa/autonomous-queue-085]
@@ -14,49 +14,265 @@ on:
 permissions:
   contents: read
   actions: write
+concurrency:
+  group: gta-qa-continuation-20261214
+  cancel-in-progress: false
 jobs:
-  probe:
+  qualify:
     if: github.ref == 'refs/heads/qa/autonomous-queue-085'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 35
     env:
       GENERATION: ${{ inputs.generation || '0' }}
-      PARENT: ${{ inputs.parent_run || '0' }}
-      GH_TOKEN: ${{ github.token }}
+      PARENT_RUN: ${{ inputs.parent_run || '0' }}
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
     steps:
-      - uses: actions/download-artifact@v4
-        if: github.event_name == 'workflow_dispatch'
+      - uses: actions/checkout@v4
         with:
-          name: continuation-probe
-          run-id: ${{ inputs.parent_run }}
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/prior
-      - name: Verify actual persisted checkpoint and next-stage dispatch contract
+          sparse-checkout: qa/entity-qa
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Validate credit headroom without exposing billing figures
+        run: |
+          set -e
+          test -n "$MODAL_TOKEN_ID" && test -n "$MODAL_TOKEN_SECRET"
+          pip install modal==1.7.0 cryptography==45.0.5 numpy==1.26.4
+          modal billing summary --for "this month" --json > "$RUNNER_TEMP/modal-billing.json"
+          python - <<'PY'
+          import json,decimal,os
+          d=json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"modal-billing.json")))
+          assert 0<=decimal.Decimal(d["metered_cost"])<25 and decimal.Decimal(d["billed_cost"])==0
+          print("CREDIT_HEADROOM_PASS")
+          PY
+      - name: Generate one-time in-run encryption key
+        if: env.GENERATION == '0'
         run: |
           python - <<'PY'
-          import json,os,pathlib,hashlib
-          p=pathlib.Path(os.environ["RUNNER_TEMP"]);g=int(os.environ["GENERATION"]);rid=int(os.environ["GITHUB_RUN_ID"])
-          assert 0<=g<=2
-          if g:
-           prior=json.loads((p/"prior/receipt.json").read_text())
-           assert prior["generation"]==g-1 and prior["run_id"]==int(os.environ["PARENT"])
-           assert prior["checkpoint_sha256"]==hashlib.sha256(str(prior["state"]).encode()).hexdigest()
-           state=prior["state"]+g+1
-          else:
-           assert os.environ["PARENT"]=="0"
-           state=1
-          out=p/"out";out.mkdir()
-          receipt={"scope":"dispatch transport qualification only; not a gameplay test","generation":g,"run_id":rid,"parent_run":int(os.environ["PARENT"]),"state":state,"checkpoint_sha256":hashlib.sha256(str(state).encode()).hexdigest(),"next":g+1 if g<2 else None}
-          (out/"receipt.json").write_text(json.dumps(receipt))
-          print("QUEUE_PROBE_RECEIPT "+json.dumps(receipt))
+          import os,pathlib
+          from cryptography.hazmat.primitives import serialization
+          from cryptography.hazmat.primitives.asymmetric import rsa
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])
+          key=rsa.generate_private_key(public_exponent=65537,key_size=3072)
+          (p/"handoff-public").mkdir()
+          (p/"handoff-public"/"public.pem").write_bytes(key.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo))
+          f=p/"handoff-private.pem"
+          f.write_bytes(key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption()))
+          f.chmod(0o600)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: env.GENERATION == '0'
+        with:
+          name: handoff-public-key
+          path: ${{ runner.temp }}/handoff-public/public.pem
+          retention-days: 1
+      - name: Receive authenticated encrypted short-lived source handoff
+        if: env.GENERATION == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import os,json,time,base64,hashlib,urllib.request,urllib.error,urllib.parse,pathlib
+          from cryptography.hazmat.primitives import serialization,hashes
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          p=pathlib.Path(os.environ["RUNNER_TEMP"]); rid=os.environ["GITHUB_RUN_ID"]
+          url="https://api.github.com/repos/"+os.environ["GITHUB_REPOSITORY"]+"/contents/qa/modal-handoff/"+rid+".json?ref="+urllib.parse.quote("qa/autonomous-queue-085",safe="")
+          headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"private-qa-handoff"}
+          deadline=time.monotonic()+600
+          env=None
+          while time.monotonic()<deadline:
+           try:
+            with urllib.request.urlopen(urllib.request.Request(url,headers=headers),timeout=10) as r:
+             env=json.loads(base64.b64decode(json.load(r)["content"]))
+            break
+           except urllib.error.HTTPError as e:
+            if e.code!=404: raise SystemExit("HANDOFF_LOOKUP_FAILED")
+           except Exception:
+            raise SystemExit("HANDOFF_LOOKUP_FAILED")
+           time.sleep(3)
+          if env is None: raise SystemExit("HANDOFF_EXPIRED")
+          try:
+           key=serialization.load_pem_private_key((p/"handoff-private.pem").read_bytes(),password=None)
+           keybytes=key.decrypt(base64.b64decode(env["key"]),padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+           payload=json.loads(AESGCM(keybytes).decrypt(base64.b64decode(env["nonce"]),base64.b64decode(env["data"]),rid.encode()))
+           assert payload["run_id"]==rid and time.time()<payload["expires"]
+           resultkey=serialization.load_pem_public_key(payload["result_public_key"].encode())
+           assert resultkey.key_size>=3072
+           (p/"result-public.pem").write_text(payload["result_public_key"])
+           private=p/"private-input"; private.mkdir(mode=0o700)
+           u=urllib.parse.urlparse(payload["source_url"])
+           assert u.scheme=="https" and u.hostname.endswith(".oaiusercontent.com") and not u.username
+           with urllib.request.urlopen(urllib.request.Request(payload["source_url"],headers={"User-Agent":"private-qa-source"}),timeout=60) as r:
+            final=urllib.parse.urlparse(r.geturl());assert final.scheme=="https" and final.hostname.endswith(".oaiusercontent.com")
+            data=r.read(40000001)
+           assert len(data)<40000000 and hashlib.sha256(data).hexdigest()=="5fb74cc603ba0870cf4fa1c760bce576806b9ac023cdff06066414100c6d31fa"
+           (private/"original.zip").write_bytes(data)
+           key=base64.b64decode(payload["geometry_aes_key"]);assert len(key)==32
+           (private/"geometry-aes-key").write_bytes(key)
+           key=base64.b64decode(payload["field_aes_key"]);assert len(key)==32
+           (private/"field-aes-key").write_bytes(key)
+           assert len(payload["poses"])==24 and all(len(row)==4 for row in payload["poses"])
+           (private/"poses.json").write_text(json.dumps(payload["poses"]))
+           print("PRIVATE_SOURCES_HASH_VERIFIED")
+          except Exception as e:
+           raise SystemExit("PRIVATE_HANDOFF_REJECTED_"+type(e).__name__+("_"+str(e.code) if isinstance(e,urllib.error.HTTPError) else ""))
+          finally:
+           (p/"handoff-private.pem").unlink(missing_ok=True)
+          PY
+      - uses: actions/download-artifact@v4
+        if: env.GENERATION == '0'
+        with:
+          name: sealed-neural-video-geometry
+          run-id: 49356166145
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/encrypted-geometry
+      - uses: actions/download-artifact@v4
+        if: env.GENERATION == '0'
+        with:
+          name: sealed-actual-photometric
+          run-id: 49385642593
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/encrypted-field
+      - name: Unseal measured geometry priors
+        if: env.GENERATION == '0'
+        run: |
+          pip install pillow==11.3.0 scipy==1.15.3 trimesh==4.7.4
+          python - <<'PY'
+          import os,io,zipfile,base64,json,pathlib
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          p=pathlib.Path(os.environ["RUNNER_TEMP"]);src=p/"private-input"
+          env=json.loads((p/"encrypted-geometry/result.json").read_text())
+          key=(src/"geometry-aes-key").read_bytes()
+          b=AESGCM(key).decrypt(base64.b64decode(env["nonce"]),base64.b64decode(env["data"]),b"49356166145")
+          with zipfile.ZipFile(io.BytesIO(b)) as z:
+           for n in ("mesh.glb","priors.npz","report.json"):
+            (src/n).write_bytes(z.read(n))
+          (src/"geometry-aes-key").unlink()
+          env=json.loads((p/"encrypted-field/result.json").read_text())
+          key=(src/"field-aes-key").read_bytes()
+          b=AESGCM(key).decrypt(base64.b64decode(env["nonce"]),base64.b64decode(env["data"]),b"49385642593")
+          with zipfile.ZipFile(io.BytesIO(b)) as z:(src/"field.npz").write_bytes(z.read("field.npz"))
+          (src/"field-aes-key").unlink()
+          print("CHECKPOINT_REUSED")
+          PY
+      - name: Resume verified checkpoint and execute new actual CUDA family
+        run: |
+          cat > render_app.py <<'PY'
+          import modal,json,os,io,zipfile,hashlib
+          from pathlib import Path
+          app=modal.App("gta-qa-autonomous-continuation")
+          vol=modal.Volume.from_name("gta-qa-continuation-49397558842",create_if_missing=True)
+          image=(modal.Image.from_registry("nvidia/cuda:12.4.1-devel-ubuntu22.04",add_python="3.11")
+           .apt_install("build-essential","ninja-build")
+           .pip_install("torch==2.4.1",index_url="https://download.pytorch.org/whl/cu124")
+           .env({"TORCH_CUDA_ARCH_LIST":"8.9","MAX_JOBS":"2","BUILD_NO_CUDA":"1","TORCH_EXTENSIONS_DIR":"/root/.cache/torch_extensions"})
+           .pip_install("numpy==1.26.4","ninja","jaxtyping","rich","packaging==24.2","gsplat==1.5.3")
+           .run_commands("timeout 480s python -c 'from gsplat.cuda._backend import _C; assert _C is not None'")
+           .apt_install("ffmpeg","libgl1","libgomp1","libglib2.0-0")
+           .pip_install("scipy==1.15.3","scikit-image==0.25.2","opencv-python-headless==4.11.0.86")
+           .apt_install("fonts-dejavu-core")
+           .add_local_file("qa/entity-qa/autonomous_vector_hud.py","/root/autonomous_vector_hud.py")
+           .add_local_file("qa/entity-qa/gsplat_queue_worker.py","/root/gsplat_queue_worker.py"))
+          @app.function(image=image,gpu="L4",cpu=4,memory=8192,timeout=240,startup_timeout=600,max_containers=1,scaledown_window=2,retries=0,volumes={"/qa-state":vol})
+          def render(generation,parent,run_id,code_digest):
+           from gsplat_queue_worker import run
+           p=Path("/qa-state")
+           vol.reload()
+           state=p/"state.json"
+           if generation:
+            prior=json.loads(state.read_text())
+            assert prior["generation"]==generation-1 and prior["run_id"]==parent and prior["code_digest"]==code_digest
+            checkpoint=(p/"checkpoint.npz").read_bytes()
+            assert hashlib.sha256(checkpoint).hexdigest()==prior["checkpoint_sha256"]
+            print("QUEUE_PARENT_CHECKPOINT_VERIFIED",parent,flush=True)
+           else:
+            assert parent==0 and not state.exists()
+            checkpoint=None
+           r,b=run((p/"original.zip").read_bytes(),(p/"priors.npz").read_bytes(),(p/"field.npz").read_bytes(),json.loads((p/"poses.json").read_text()),generation,checkpoint)
+           if generation:assert abs(r["initial"]["means"]["full"]-prior["best_full"])<.0005
+           with zipfile.ZipFile(io.BytesIO(b)) as z:cp=z.read("checkpoint.npz")
+           (p/"checkpoint.tmp").write_bytes(cp);os.replace(p/"checkpoint.tmp",p/"checkpoint.npz")
+           new={"generation":generation,"run_id":run_id,"parent_run":parent,"best_full":r["best"]["means"]["full"],"code_digest":code_digest,"checkpoint_sha256":hashlib.sha256(cp).hexdigest(),"stop_reason":r["stop_reason"]}
+           (p/"state.tmp").write_text(json.dumps(new));os.replace(p/"state.tmp",state);vol.commit()
+           r["checkpoint_state"]=new
+           return r,b,(p/"result-public.pem").read_bytes()
+          @app.local_entrypoint()
+          def main():
+           p=Path(os.environ["RUNNER_TEMP"]);g=int(os.environ["GENERATION"]);parent=int(os.environ["PARENT_RUN"]);rid=int(os.environ["GITHUB_RUN_ID"])
+           assert 0<=g<=3 and (parent==0 if g==0 else parent>0)
+           if g==0:
+            with vol.batch_upload(force=False) as batch:
+             for n in ("original.zip","priors.npz","field.npz","poses.json"):
+              batch.put_file(p/"private-input"/n,"/"+n)
+             batch.put_file(p/"result-public.pem","/result-public.pem")
+           code=hashlib.sha256(Path("qa/entity-qa/gsplat_queue_worker.py").read_bytes()+Path("qa/entity-qa/autonomous_vector_hud.py").read_bytes()).hexdigest()
+           r,b,key=render.remote(g,parent,rid,code)
+           print("AUTONOMOUS_QUEUE_RECEIPT "+json.dumps(r),flush=True)
+           (p/"component-result.zip").write_bytes(b);(p/"result-public.pem").write_bytes(key)
+           (p/"queue-summary.json").write_text(json.dumps(r,indent=2))
+          PY
+          timeout 900s modal run render_app.py
+      - name: Seal private neural outputs
+        run: |
+          python - <<'PY'
+          import os,json,base64,pathlib
+          from cryptography.hazmat.primitives import hashes,serialization
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          p=pathlib.Path(os.environ["RUNNER_TEMP"]);key=serialization.load_pem_public_key((p/"result-public.pem").read_bytes())
+          k=AESGCM.generate_key(bit_length=256);nonce=os.urandom(12)
+          ct=AESGCM(k).encrypt(nonce,(p/"component-result.zip").read_bytes(),os.environ["GITHUB_RUN_ID"].encode())
+          wrapped=key.encrypt(k,padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+          enc=lambda x:base64.b64encode(x).decode()
+          out=p/"sealed-result";out.mkdir()
+          (out/"result.json").write_text(json.dumps(dict(key=enc(wrapped),nonce=enc(nonce),data=enc(ct))))
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: continuation-probe
-          path: ${{ runner.temp }}/out/receipt.json
+          name: sealed-autonomous-queue
+          path: ${{ runner.temp }}/sealed-result/result.json
           retention-days: 1
-      - name: Dispatch successor without user input
-        if: env.GENERATION != '2'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: autonomous-queue-benchmark
+          path: ${{ runner.temp }}/queue-summary.json
+          retention-days: 7
+      - name: Check billing and delete transient data
+        if: always()
         run: |
-          gh workflow run qa-autonomous-queue.yml --repo "$GITHUB_REPOSITORY" --ref qa/autonomous-queue-085 -f generation="$((GENERATION+1))" -f parent_run="$GITHUB_RUN_ID"
-          echo "SUCCESSOR_DISPATCH_ACCEPTED"
+          rm -rf "$RUNNER_TEMP/project" "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/bundle.tar.gz" "$RUNNER_TEMP/private-input" "$RUNNER_TEMP/component-result.zip" "$RUNNER_TEMP/handoff-private.pem" "$RUNNER_TEMP/result-public.pem"
+          modal billing summary --for "this month" --json > "$RUNNER_TEMP/modal-post.json"
+          python - <<'PY'
+          import json,decimal,os
+          assert decimal.Decimal(json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"modal-post.json")))["billed_cost"])==0
+          print("ZERO_BILLED_COST_POSTCHECK")
+          PY
+
+      - name: Continue automatically or close temporary private data
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          decision=$(python - <<'PY'
+          import json,os
+          r=json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"queue-summary.json")))
+          assert r["generation"]==int(os.environ["GENERATION"])
+          print(r["stop_reason"])
+          PY
+          )
+          if [ "$decision" = NEXT_METHOD ]; then
+            test "$GENERATION" -lt 3
+            gh workflow run qa-autonomous-queue.yml --repo "$GITHUB_REPOSITORY" --ref qa/autonomous-queue-085 -f generation="$((GENERATION+1))" -f parent_run="$GITHUB_RUN_ID"
+            echo "AUTONOMOUS_SUCCESSOR_DISPATCHED"
+          else
+            python - <<'PY'
+          import modal
+          v=modal.Volume.from_name("gta-qa-continuation-49397558842",create_if_missing=False)
+          for n in ("original.zip","priors.npz","field.npz","poses.json","result-public.pem","checkpoint.npz","state.json"):
+           v.remove_file("/"+n)
+          print("TASK_PRIVATE_VOLUME_FILES_REMOVED")
+          PY
+          fi
+# Four distinct method families; no open-ended spend or native promotion.
