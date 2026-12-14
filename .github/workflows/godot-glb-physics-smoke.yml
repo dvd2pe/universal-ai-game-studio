@@ -1,0 +1,132 @@
+name: Godot GLB physics integration smoke
+on:
+  push:
+    branches: [qa/godot-public-dependency-smoke]
+    paths: [.github/workflows/godot-glb-physics-smoke.yml]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  integration:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      LIBGL_ALWAYS_SOFTWARE: "1"
+    steps:
+      - name: Native GLB import, collision and rendering
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fLsS --retry 2 --max-time 120 https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip -o godot.zip
+          echo "02ec53d1cc7dbb9cc6355393c61b9ab43d1244751a124f10248a4802830788cd  godot.zip" | sha256sum -c
+          unzip -q godot.zip
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb xauth libgl1-mesa-dri
+          mkdir -p smoke
+          cat > smoke/project.godot <<'EOF'
+          config_version=5
+          [application]
+          config/name="PublicGodotGLBSmoke"
+          [display]
+          window/size/viewport_width=320
+          window/size/viewport_height=240
+          [rendering]
+          renderer/rendering_method="gl_compatibility"
+          EOF
+          python3 - <<'PY'
+          import json, struct, hashlib
+          from pathlib import Path
+          p=Path("fixture.glb")
+          vertices=[(-.5,-.5,-.5),(.5,-.5,-.5),(.5,.5,-.5),(-.5,.5,-.5),(-.5,-.5,.5),(.5,-.5,.5),(.5,.5,.5),(-.5,.5,.5)]
+          indices=[0,2,1,0,3,2,4,5,6,4,6,7,0,4,7,0,7,3,1,2,6,1,6,5,0,1,5,0,5,4,3,7,6,3,6,2]
+          b=b"".join(struct.pack("<3f",*v) for v in vertices)+struct.pack("<36H",*indices)
+          d={"asset":{"version":"2.0"},"extensionsUsed":["KHR_materials_unlit"],"scene":0,"scenes":[{"nodes":[0,1,2]}],"nodes":[{"name":"Ground","mesh":0,"translation":[0,-.25,0],"scale":[8,.5,8]},{"name":"Vehicle","mesh":1,"translation":[0,1,0]},{"name":"Camera","camera":0,"translation":[0,1.2,5]}],"cameras":[{"type":"perspective","perspective":{"yfov":0.8,"znear":0.05,"zfar":100}}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1,"material":0}]},{"primitives":[{"attributes":{"POSITION":0},"indices":1,"material":1}]}],"materials":[{"doubleSided":True,"pbrMetallicRoughness":{"baseColorFactor":[.25,.25,.25,1]},"extensions":{"KHR_materials_unlit":{}}},{"doubleSided":True,"pbrMetallicRoughness":{"baseColorFactor":[1,0,0,1]},"extensions":{"KHR_materials_unlit":{}}}],"buffers":[{"byteLength":len(b)}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":96,"target":34962},{"buffer":0,"byteOffset":96,"byteLength":72,"target":34963}],"accessors":[{"bufferView":0,"componentType":5126,"count":8,"type":"VEC3","min":[-.5,-.5,-.5],"max":[.5,.5,.5]},{"bufferView":1,"componentType":5123,"count":36,"type":"SCALAR","min":[0],"max":[7]}]}
+          j=json.dumps(d,separators=(",",":")).encode()
+          j+=b" "*((-len(j))%4)
+          blob=struct.pack("<4sII",b"glTF",2,12+8+len(j)+8+len(b))+struct.pack("<I4s",len(j),b"JSON")+j+struct.pack("<I4s",len(b),b"BIN\0")+b
+          p.write_bytes(blob)
+          print("Synthetic GLB SHA256",hashlib.sha256(blob).hexdigest())
+          PY
+          cat > smoke/smoke.gd <<'GD'
+          extends SceneTree
+          
+          func _initialize():
+              call_deferred("_test")
+          
+          func fail(message: String):
+              printerr("FAIL " + message)
+              quit(1)
+          
+          func _test():
+              root.size = Vector2i(320, 240)
+              var doc = GLTFDocument.new()
+              var state = GLTFState.new()
+              if doc.append_from_file(OS.get_cmdline_user_args()[0], state) != OK:
+                  fail("GLB parse")
+                  return
+              var scene = doc.generate_scene(state)
+              if scene == null:
+                  fail("GLB scene")
+                  return
+              root.add_child(scene)
+              var ground = scene.find_child("Ground", true, false) as MeshInstance3D
+              var car = scene.find_child("Vehicle", true, false) as MeshInstance3D
+              var camera = scene.find_child("Camera", true, false) as Camera3D
+              if ground == null or car == null or camera == null:
+                  fail("Imported semantic nodes")
+                  return
+              camera.current = true
+              print("PASS GLB geometry, material, camera and two named meshes")
+              ground.create_trimesh_collision()
+              await physics_frame
+              await physics_frame
+              await process_frame
+              var query = PhysicsRayQueryParameters3D.create(Vector3(3,3,0), Vector3(3,-2,0))
+              var hit = ground.get_world_3d().direct_space_state.intersect_ray(query)
+              if hit.is_empty() or abs(hit.position.y) > 0.02:
+                  fail("Imported ground collider")
+                  return
+              print("PASS imported mesh raycast y=", hit.position.y)
+              var actor = CharacterBody3D.new()
+              actor.position = Vector3(3,0.7,0)
+              var shape = CollisionShape3D.new()
+              var sphere = SphereShape3D.new()
+              sphere.radius = 0.3
+              shape.shape = sphere
+              actor.add_child(shape)
+              root.add_child(actor)
+              await physics_frame
+              await physics_frame
+              var collision = actor.move_and_collide(Vector3(0,-1,0))
+              if collision == null or actor.position.y < 0.25 or actor.position.y > 0.4:
+                  fail("Character floor collision")
+                  return
+              print("PASS character collision y=", actor.position.y)
+              await process_frame
+              await RenderingServer.frame_post_draw
+              var a = root.get_texture().get_image()
+              if a == null or a.is_empty() or a.get_size() != Vector2i(320,240):
+                  fail("Frame A")
+                  return
+              var center = a.get_pixel(160,120)
+              if center.r < 0.6 or center.g > 0.3:
+                  fail("Imported red material at center")
+                  return
+              if a.save_png("user://fixture-a.png") != OK:
+                  fail("Frame A save")
+                  return
+              car.position.x += 1.5
+              await process_frame
+              await RenderingServer.frame_post_draw
+              var b = root.get_texture().get_image()
+              if b == null or b.is_empty() or a.get_data() == b.get_data() or b.get_pixel(160,120).r > 0.6:
+                  fail("Imported vehicle independent motion")
+                  return
+              if b.save_png("user://fixture-b.png") != OK:
+                  fail("Frame B save")
+                  return
+              print("PASS imported vehicle motion, material and two actual framebuffers")
+              quit(0)
+          GD
+          timeout 90s xvfb-run -a ./Godot_v4.5.1-stable_linux.x86_64 --path smoke --rendering-method gl_compatibility --audio-driver Dummy --script res://smoke.gd -- "$RUNNER_TEMP/fixture.glb"
+          sha256sum "$HOME/.local/share/godot/app_userdata/PublicGodotGLBSmoke"/fixture-*.png
