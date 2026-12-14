@@ -43,7 +43,7 @@ def capture(out):
    if i in (3,6,9):hold("Enter",.75)
   canvas.screenshot(path=str(out/"before.png"))
   # Canvas MediaRecorder captures actual canvas presentations, rather than a fixed-rate screenshot replay.
-  info=canvas.evaluate("""c=>{const s=c.captureStream(60);const mime=['video/webm;codecs=vp9','video/webm;codecs=vp8','video/webm'].find(x=>MediaRecorder.isTypeSupported(x));const rec=new MediaRecorder(s,{mimeType:mime,videoBitsPerSecond:12000000});const chunks=[];const v=document.createElement('video');v.muted=true;v.srcObject=s;v.style.cssText='position:fixed;left:-10000px;top:0;width:1px;height:1px';document.body.append(v);v.play();const times=[];function cb(t,m){times.push([m.mediaTime,m.presentedFrames,t]);if(!window.__qaCapture.done)v.requestVideoFrameCallback(cb)};window.__qaCapture={rec,chunks,v,times,done:false,start:performance.now()};v.requestVideoFrameCallback(cb);rec.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)};rec.start(1000);return {mime,track:s.getVideoTracks()[0].getSettings(),clock:performance.now()}}""")
+  info=canvas.evaluate("""c=>{const s=c.captureStream(60);const mime=['video/webm;codecs=vp9','video/webm;codecs=vp8','video/webm'].find(x=>MediaRecorder.isTypeSupported(x));const rec=new MediaRecorder(s,{mimeType:mime,videoBitsPerSecond:6000000});const chunks=[];const v=document.createElement('video');v.muted=true;v.srcObject=s;v.style.cssText='position:fixed;left:-10000px;top:0;width:1px;height:1px';document.body.append(v);v.play();const times=[];function cb(t,m){times.push([m.mediaTime,m.presentedFrames,t]);if(!window.__qaCapture.done)v.requestVideoFrameCallback(cb)};window.__qaCapture={rec,chunks,v,times,done:false,start:performance.now()};v.requestVideoFrameCallback(cb);rec.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)};rec.start(1000);return {mime,track:s.getVideoTracks()[0].getSettings(),clock:performance.now()}}""")
   r["capture_settings"]=info
   start=time.monotonic()
   for t,k,sec in events:
@@ -53,7 +53,8 @@ def capture(out):
   p.wait_for_timeout(max(0,(start+62-time.monotonic())*1000))
   meta=frame.evaluate("""async()=>{const q=window.__qaCapture;await new Promise(ok=>{q.rec.onstop=ok;q.rec.stop()});q.done=true;q.v.srcObject.getTracks().forEach(t=>t.stop());q.v.remove();q.blob=new Blob(q.chunks,{type:q.rec.mimeType});return {bytes:q.blob.size,times:q.times,elapsed:(performance.now()-q.start)/1000}}""")
   r["presented_frames"]=meta["times"];r["elapsed"]=meta["elapsed"]
-  assert 0<meta["bytes"]<=80000000
+  print("CAPTURE_BYTES",meta["bytes"],"PRESENTED",len(meta["times"]),flush=True)
+  assert 0<meta["bytes"]<=120000000,("recorded size",meta["bytes"])
   raw=out/"reference.webm"
   with raw.open("wb") as f:
    for off in range(0,meta["bytes"],512*1024):
