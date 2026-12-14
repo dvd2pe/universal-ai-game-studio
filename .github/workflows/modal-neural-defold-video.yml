@@ -179,3 +179,5 @@ jobs:
           assert decimal.Decimal(json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"modal-post.json")))["billed_cost"])==0
           print("ZERO_BILLED_COST_POSTCHECK")
           PY
+
+# Retry strict glTF compilation after repairing cancelled vertex normals.
