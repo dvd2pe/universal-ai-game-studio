@@ -1,0 +1,127 @@
+name: Modal GPU parallel geometry qualification
+on:
+  push:
+    branches: [qa/modal-auth-preflight-20261214]
+    paths: ['.github/workflows/modal-gpu-parallel-geometry.yml']
+permissions:
+  contents: read
+concurrency:
+  group: modal-gpu-qualification
+  cancel-in-progress: false
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Validate authentication and conservative credit headroom
+        run: |
+          set -e
+          test -n "$MODAL_TOKEN_ID" && test -n "$MODAL_TOKEN_SECRET"
+          pip install modal==1.7.0
+          modal billing summary --for "this month" --json > "$RUNNER_TEMP/modal-billing.json"
+          python - <<'PY'
+          import json,decimal,os
+          d=json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"modal-billing.json")))
+          gross=decimal.Decimal(d["metered_cost"])
+          billed=decimal.Decimal(d["billed_cost"])
+          assert gross.is_finite() and billed.is_finite() and 0<=gross<25 and billed==0
+          print("CREDIT_HEADROOM_PASS")
+          PY
+      - name: Run two bounded GPU workers with multiview reconstruction
+        run: |
+          cat > qualify.py <<'PY'
+          import modal,json
+          from pathlib import Path
+          app=modal.App("game-factory-parallel-geometry-qa")
+          image=modal.Image.from_registry("nvidia/cuda:12.4.1-devel-ubuntu22.04",add_python="3.11").pip_install("numpy==1.26.4","scipy==1.15.3","cupy-cuda12x==13.4.1")
+          @app.function(image=image,gpu="L4",cpu=2,memory=4096,timeout=90,startup_timeout=180,max_containers=2,scaledown_window=2,retries=0)
+          def bench(seed):
+           import time,hashlib,subprocess
+           import numpy as np
+           import cupy as cp
+           from scipy.ndimage import gaussian_filter
+           from cupyx.scipy.ndimage import gaussian_filter as cg
+           rng=np.random.default_rng(seed)
+           # Independently generated calibrated three-view fixture.
+           xyz=rng.uniform([-2,-1,3],[2,1,8],size=(2048,3))
+           X=np.column_stack([xyz,np.ones(len(xyz))])
+           P=np.stack([np.column_stack([np.eye(3),[-x,0,0]]) for x in [0,1.2,-0.8]])
+           q=np.einsum("vij,nj->vni",P,X); uv=q[:,:,:2]/q[:,:,2:]
+           def triang(xp,ps,us):
+            rows=[]
+            for j in range(3):
+             rows.extend([us[j,:,0,None]*ps[j,2]-ps[j,0],us[j,:,1,None]*ps[j,2]-ps[j,1]])
+            A=xp.stack(rows,axis=1)
+            _,_,vt=xp.linalg.svd(A,full_matrices=False)
+            h=vt[:,-1,:]
+            return h[:,:3]/h[:,3,None]
+           truth=triang(np,P,uv)
+           pg,ug=cp.asarray(P),cp.asarray(uv)
+           got=cp.asnumpy(triang(cp,pg,ug))
+           geom=float(np.max(np.abs(got-xyz)))
+           parity=float(np.max(np.abs(got-truth)))
+           assert geom<1e-8 and parity<1e-8,(geom,parity)
+           y,x=np.mgrid[:490,:960]
+           a=np.stack([((x//13+y//17)%2)*110+60,100+45*np.sin(x/17),80+55*np.cos(y/19)],axis=-1).astype(np.float64)
+           b=np.clip(a+rng.normal(0,4,a.shape),0,255)
+           def calc(a,b,g,xp):
+            u,v=g(a),g(b)
+            va,vb=xp.maximum(0,g(a*a)-u*u),xp.maximum(0,g(b*b)-v*v)
+            cov=g(a*b)-u*v
+            return ((2*u*v+6.5025)*(2*cov+58.5225)/((u*u+v*v+6.5025)*(va+vb+58.5225))).mean(2)
+           cpu_g=lambda z:gaussian_filter(z,sigma=1.5,radius=5,axes=(0,1))
+           gpu_g=lambda z:cg(z,sigma=(1.5,1.5,0),truncate=5/1.5,mode="reflect")
+           cpu=calc(a,b,cpu_g,np)
+           ga,gb=cp.asarray(a),cp.asarray(b)
+           actual=cp.asnumpy(calc(ga,gb,gpu_g,cp))
+           error=float(np.max(np.abs(cpu-actual)))
+           assert error<1e-8,error
+           ident=cp.asnumpy(calc(ga,ga,gpu_g,cp))
+           assert float(np.max(np.abs(ident-1)))<1e-10
+           device=subprocess.check_output(["nvidia-smi","--query-gpu=name,uuid","--format=csv,noheader"],text=True).strip().split(", ")
+           # Active concurrent work, not an idle/sleep overlap.
+           start=time.time(); deadline=time.monotonic()+15; n=0
+           while time.monotonic()<deadline:
+            calc(ga,gb,gpu_g,cp); triang(cp,pg,ug)
+            cp.cuda.Stream.null.synchronize(); n+=1
+           end=time.time()
+           return dict(seed=seed,device=device[0],gpu_fingerprint=hashlib.sha256(device[-1].encode()).hexdigest()[:16],points=2048,views=3,geometry_max_abs_error=geom,geometry_cpu_gpu_error=parity,ssim_cpu_gpu_error=error,ssim=float(actual.mean()),iterations=n,compute_start=start,compute_end=end,scope="INDEPENDENT_CALIBRATED_FIXTURE_NOT_GTA")
+          @app.local_entrypoint()
+          def main():
+           rows=list(bench.map([17,29]))
+           assert len(rows)==2
+           overlap=max(0,min(r["compute_end"] for r in rows)-max(r["compute_start"] for r in rows))
+           distinct=len({r["gpu_fingerprint"] for r in rows})==2
+           evidence=dict(scope="GPU qualification, independent synthetic fixture",rows=rows,parallel_overlap_seconds=overlap,distinct_gpus=distinct,parallel_pass=distinct and overlap>0)
+           Path("evidence").mkdir(exist_ok=True)
+           Path("evidence/qualification.json").write_text(json.dumps(evidence,indent=2))
+           print("GPU_QUALIFICATION "+json.dumps(evidence),flush=True)
+           assert distinct and overlap>0,"No measured overlap across distinct GPUs"
+          PY
+          python -m py_compile qualify.py
+          timeout 360s modal run qualify.py
+      - name: Recheck billing without publishing account figures
+        if: always()
+        run: |
+          if command -v modal >/dev/null; then
+            modal billing summary --for "this month" --json > "$RUNNER_TEMP/modal-post.json"
+            python - <<'PY'
+          import json,decimal,os
+          d=json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"modal-post.json")))
+          assert decimal.Decimal(d["billed_cost"])==0
+          print("ZERO_BILLED_COST_POSTCHECK")
+          PY
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: modal-gpu-geometry-qualification
+          path: evidence/qualification.json
+          retention-days: 7
+          if-no-files-found: warn
