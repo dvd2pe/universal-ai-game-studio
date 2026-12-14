@@ -79,6 +79,7 @@ jobs:
           shader_type spatial;
           render_mode unshaded,cull_disabled;
           varying vec3 wp;
+          uniform vec3 active_camera;
           uniform sampler2D rgb0 : source_color, filter_linear, repeat_disable;
           uniform sampler2D dep0 : filter_nearest, repeat_disable;
           uniform vec3 pos0;
@@ -117,7 +118,7 @@ jobs:
               vec3 dz=texture(dep,uv).rgb;
               float depth=(round(dz.r*255.0)*256.0+round(dz.g*255.0))/65534.0*16.0;
               if(dz.b<0.5||abs(z-depth)>max(0.025,0.035*z)){return vec4(0.0);}
-              float weight=1.0/(0.00001+pow(length(CAMERA_POSITION_WORLD-p),3.0));
+              float weight=1.0/(0.00001+pow(length(active_camera-p),3.0));
               return vec4(texture(rgb,uv).rgb*weight,weight);
           }
           void fragment(){
@@ -205,6 +206,8 @@ jobs:
                   cam.position=vec(s["position"])
                   cam.look_at(vec(s["target"]),vec(s["up"]))
                   cam.fov=s["fov"]
+                  if projector != null:
+                      projector.set_shader_parameter("active_camera",cam.position)
                   await process_frame
                   await RenderingServer.frame_post_draw
                   var im=root.get_texture().get_image()
@@ -217,7 +220,8 @@ jobs:
               quit(0)
           GD
           timeout 90s xvfb-run -a ./Godot_v4.5.1-stable_linux.x86_64 --path smoke --rendering-method gl_compatibility --audio-driver Dummy --script res://smoke.gd -- "$RUNNER_TEMP/input/mesh.glb" "$RUNNER_TEMP/poses.json" "$RUNNER_TEMP/base"
-          timeout 90s xvfb-run -a ./Godot_v4.5.1-stable_linux.x86_64 --path smoke --rendering-method gl_compatibility --audio-driver Dummy --script res://smoke.gd -- "$RUNNER_TEMP/input/mesh.glb" "$RUNNER_TEMP/poses.json" "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/projectors.json"
+          timeout 90s xvfb-run -a ./Godot_v4.5.1-stable_linux.x86_64 --path smoke --rendering-method gl_compatibility --audio-driver Dummy --script res://smoke.gd -- "$RUNNER_TEMP/input/mesh.glb" "$RUNNER_TEMP/poses.json" "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/projectors.json" 2>&1 | tee "$RUNNER_TEMP/shader-render.log"
+          if grep -Eq "SHADER ERROR|Shader compilation failed" "$RUNNER_TEMP/shader-render.log"; then exit 1; fi
           cat > qa.py <<'PY'
           import os,pathlib,json,hashlib
           import numpy as np
