@@ -39,7 +39,7 @@ jobs:
           target_color=np.array([.72,.38,.16])
           initial_color=np.array([.2,.65,.65])
           target=mi.render(scene,params,spp=64,seed=5)
-          params[key]=mi.Color3f(*initial_color);params.update()
+          params[key]=mi.Color3f(*map(float,initial_color));params.update()
           baseline=float(dr.mean(dr.square(mi.render(scene,params,spp=64,seed=7)-target))[0])
           opt=mi.ad.Adam(lr=.04)
           opt[key]=params[key]
