@@ -1,0 +1,114 @@
+name: Public Godot dependency and native smoke
+on:
+  push:
+    branches: [qa/godot-public-dependency-smoke]
+    paths: [.github/workflows/godot-public-dependency-smoke.yml]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  archives:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Fetch and verify public upstream archives
+        run: |
+          python3 - <<'PY'
+          import concurrent.futures, hashlib, pathlib, subprocess, tempfile
+          sources = [["godotengine/godot","https://codeload.github.com/godotengine/godot/tar.gz/f62fdbde15035c5576dad93e586201f4d41ef0cb"],["video2game/video2game","https://codeload.github.com/video2game/video2game/tar.gz/7bcf8ae754240b9fd2de75a154eb73c75a146b79"],["ByteDance-Seed/Depth-Anything-3","https://codeload.github.com/ByteDance-Seed/Depth-Anything-3/tar.gz/3d835ec1a5802d64a8b8b15f817a1ab54809bfe4"],["facebookresearch/sam2","https://codeload.github.com/facebookresearch/sam2/tar.gz/2b90b9f5ceec907a1c18123530e92e794ad901a4"],["colmap/colmap","https://codeload.github.com/colmap/colmap/tar.gz/295f3b48efd50c8359a9de4861d9e4e339884a88"],["nerfstudio-project/gsplat","https://codeload.github.com/nerfstudio-project/gsplat/tar.gz/512d366b67073d77ca099ede742683c165dfc23b"],["isl-org/Open3D","https://codeload.github.com/isl-org/Open3D/tar.gz/d40a92d1f0631093bb624a79da2f56242b1be72b"],["mitsuba-renderer/mitsuba3","https://codeload.github.com/mitsuba-renderer/mitsuba3/tar.gz/c174d23dd15e6761da0c4575788c1b90041301d0"],["mitsuba-renderer/drjit","https://codeload.github.com/mitsuba-renderer/drjit/tar.gz/f8dcb6238f7f823a4129a49d365ef55d4a43d2e7"],["optuna/optuna","https://codeload.github.com/optuna/optuna/tar.gz/9fa7c90e431008144a828c90b4e09c5a347df06e"],["DES-Lab/AALpy","https://codeload.github.com/DES-Lab/AALpy/tar.gz/f4cf6d61968f9d04f6b5a1007480b4b1c6fce44b"],["zeux/meshoptimizer","https://codeload.github.com/zeux/meshoptimizer/tar.gz/67a14bf4845963b35b67f857234ab3baf62260d9"],["sunset1995/py360convert","https://codeload.github.com/sunset1995/py360convert/tar.gz/5450b675e017b106e74e625ad6224143a264e881"],["jrouwe/JoltPhysics","https://codeload.github.com/jrouwe/JoltPhysics/tar.gz/7eeabd2c0e95f018d55d0c73f4a03027ff1b7949"],["recastnavigation/recastnavigation","https://codeload.github.com/recastnavigation/recastnavigation/tar.gz/9f4ce64458dfae86e1239c525ddc219c4e9e06f1"],["facebookresearch/map-anything","https://codeload.github.com/facebookresearch/map-anything/tar.gz/b9e220cd778b8559e8a868a553bc6890e684ae94"],["facebookresearch/pytorch3d","https://codeload.github.com/facebookresearch/pytorch3d/tar.gz/590f1630a5c83e053d7f34af2b2c0b4cb3794282"],["cvg/LightGlue","https://codeload.github.com/cvg/LightGlue/tar.gz/5a650c444718caffc2669dc0094cde908f42dd73"],["symforce-org/symforce","https://codeload.github.com/symforce-org/symforce/tar.gz/f3745bc494ed209258991b1dc033580e73f81ea6"],["blender/blender","https://codeload.github.com/blender/blender/tar.gz/74996bec5ce51f32187e53e162db1d21a08a2d48"],["black-forest-labs/flux","https://codeload.github.com/black-forest-labs/flux/tar.gz/802fb4713906133fcbd0d8dc5351620ca4773036"],["kornia/kornia","https://codeload.github.com/kornia/kornia/tar.gz/309e7b735c3cdddaacd595dab9689197e7bc3a9c"]]
+          def verify(item):
+              name,url=item
+              with tempfile.TemporaryDirectory() as d:
+                  p=pathlib.Path(d)/"source.tgz"
+                  subprocess.run(["curl","-fLsS","--retry","2","--max-time","120",url,"-o",str(p)],check=True)
+                  subprocess.run(["tar","-tzf",str(p)],stdout=subprocess.DEVNULL,check=True)
+                  with p.open("rb") as f:
+                      digest=hashlib.file_digest(f,"sha256").hexdigest()
+                  return f"PASS {name} bytes={p.stat().st_size} sha256={digest}"
+          fail=0
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+              jobs={pool.submit(verify,x):x[0] for x in sources}
+              for future in concurrent.futures.as_completed(jobs):
+                  try: print(future.result(),flush=True)
+                  except Exception as e:
+                      fail+=1
+                      print(f"FAIL {jobs[future]} {e}",flush=True)
+          print(f"Verified source archives: {len(sources)-fail}/{len(sources)}")
+          raise SystemExit(bool(fail))
+          PY
+  native:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      LIBGL_ALWAYS_SOFTWARE: "1"
+    steps:
+      - name: Download verified Godot release and render synthetic scene
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fLsS --retry 2 --max-time 120 "https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip" -o godot.zip
+          echo "02ec53d1cc7dbb9cc6355393c61b9ab43d1244751a124f10248a4802830788cd  godot.zip" | sha256sum -c
+          unzip -q godot.zip
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb xauth libgl1-mesa-dri
+          mkdir -p smoke
+          cat > smoke/project.godot <<'EOF'
+          config_version=5
+          [application]
+          config/name="PublicGodotSmoke"
+          [display]
+          window/size/viewport_width=320
+          window/size/viewport_height=240
+          [rendering]
+          renderer/rendering_method="gl_compatibility"
+          EOF
+          cat > smoke/smoke.gd <<'GD'
+          extends SceneTree
+          
+          func _initialize():
+              call_deferred("_test")
+          
+          func _test():
+              root.size = Vector2i(320, 240)
+              var scene = Node3D.new()
+              root.add_child(scene)
+              var camera = Camera3D.new()
+              scene.add_child(camera)
+              camera.position = Vector3(0, 0, 4)
+              camera.current = true
+              var cube = MeshInstance3D.new()
+              cube.mesh = BoxMesh.new()
+              var mat = StandardMaterial3D.new()
+              mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+              mat.albedo_color = Color.RED
+              cube.material_override = mat
+              scene.add_child(cube)
+              await process_frame
+              await RenderingServer.frame_post_draw
+              var a = root.get_texture().get_image()
+              if a == null or a.is_empty() or a.get_width() != 320 or a.get_height() != 240:
+                  push_error("No native framebuffer")
+                  quit(1)
+                  return
+              var pixel = a.get_pixel(160,120)
+              if pixel.r < 0.6 or pixel.g > 0.3:
+                  push_error("Expected red cube at center")
+                  quit(2)
+                  return
+              cube.position.x = 1.0
+              await process_frame
+              await RenderingServer.frame_post_draw
+              var b = root.get_texture().get_image()
+              if b == null or b.is_empty() or a.get_data() == b.get_data():
+                  push_error("Motion did not change framebuffer")
+                  quit(3)
+                  return
+              if a.save_png("user://frame-a.png") != OK or b.save_png("user://frame-b.png") != OK:
+                  quit(4)
+                  return
+              print("PASS native framebuffer, red cube, motion, two PNG files")
+              quit(0)
+          GD
+          timeout 90s xvfb-run -a ./Godot_v4.5.1-stable_linux.x86_64 --path smoke --rendering-method gl_compatibility --script res://smoke.gd
+          sha256sum "$HOME/.local/share/godot/app_userdata/PublicGodotSmoke"/frame-*.png
