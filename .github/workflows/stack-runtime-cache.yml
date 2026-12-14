@@ -1,0 +1,25 @@
+name: Stack private-input preparation (public upstream only)
+on:
+  push:
+    branches: [qa/stack-all-green]
+    paths: ['.github/workflows/stack-runtime-cache.yml']
+permissions:
+  contents: read
+jobs:
+  sam2:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Fetch and verify previously qualified upstream runtime
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/upstream"
+          cd "$RUNNER_TEMP/upstream"
+          curl -fL --retry 3 -o sam2.tar.gz https://codeload.github.com/facebookresearch/sam2/tar.gz/2b90b9f5ceec907a1c18123530e92e794ad901a4
+          curl -fL --retry 3 -o sam2.1_hiera_tiny.pt https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt
+          printf '%s  %s\n' 1f2fbfad3ffa38110368abac76c6ef9df9c282a66d5c2807bc94abf4d2fb30f8 sam2.tar.gz 7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69 sam2.1_hiera_tiny.pt | sha256sum -c
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sam2-pinned-public-runtime
+          path: ${{ runner.temp }}/upstream/
+          retention-days: 1
