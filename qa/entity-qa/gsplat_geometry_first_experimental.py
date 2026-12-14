@@ -123,7 +123,10 @@ def run(original,priors,field,poses,generation=0,resume=None):
  def snap():return [v.detach().cpu().clone() for v in allp]
  def restore(ss):
   with torch.no_grad():
-   for v,c in zip(allp,ss):v.copy_(c.to("cuda"))
+   for v,c in zip(allp,ss):
+    v.grad=None
+    if v.shape!=c.shape:v.data=c.to("cuda").clone()
+    else:v.copy_(c.to("cuda"))
  # Reload the exact previous accepted checkpoint, with matching camera and pose identities.
  names=["static_means","static_quats","static_log_scales","static_color_logits","static_opacity_logits","vehicle_means","vehicle_quats","vehicle_log_scales","vehicle_color_logits","vehicle_opacity_logits","camera_anchor_delta","vehicle_anchor_delta"]
  if resume is not None:
@@ -131,6 +134,37 @@ def run(original,priors,field,poses,generation=0,resume=None):
   assert np.array_equal(prev["K"],K) and np.array_equal(prev["E"],E) and np.array_equal(prev["poses"],poses)
   restore([torch.from_numpy(prev[k]) if k in prev else p.detach().cpu().clone() for k,p in zip(names,allp)])
   print("AUTONOMOUS_CHECKPOINT_RESUMED",generation,flush=True)
+ # Grow only from training RGB-D residuals; development pixels never seed points.
+ def grow(which):
+  with torch.no_grad():
+   xyzs=[];rgbs=[];sizes=[]
+   for i in train:
+    j=int(np.where(ids==i)[0][0]);z=D[j]
+    pred,alpha,_=render(i,onlycar=which=="vehicle",onlystatic=which=="static")
+    err=(pred[0]-target[i]).abs().mean(-1).cpu().numpy()
+    allowed=(binary_erosion(masks[i],iterations=2) if which=="vehicle" else good[i])&np.isfinite(z)&(z>.05)&(z<8)
+    allowed &= (yy%3==0)&(xx%3==0)
+    indices=np.flatnonzero(allowed)
+    if not len(indices):continue
+    values=err.ravel()[indices];indices=indices[values>=max(.10,float(np.quantile(values,.85)))]
+    if not len(indices):continue
+    indices=indices[np.argsort(err.ravel()[indices],kind="stable")[-768:]]
+    y,x=np.unravel_index(indices,(H,W));depth=z[y,x]
+    xyz=np.c_[(x+.5-K[i,0,2])*depth/K[i,0,0],(y+.5-K[i,1,2])*depth/K[i,1,1],depth]
+    ec=camera(i).detach().cpu().numpy();world=(xyz-ec[:3,3])@ec[:3,:3]
+    if which=="vehicle":
+     rot,trans,_=vehicle_pose(i);world=(world-trans.cpu().numpy())@rot.cpu().numpy()
+    xyzs.append(world);rgbs.append(refs[i][y,x]/255.);sizes.append(depth/K[i,0,0])
+   if not xyzs:return 0
+   xyz=np.concatenate(xyzs);rgb=np.concatenate(rgbs);sz=np.concatenate(sizes)
+   _,idx=np.unique(np.floor(xyz/.003).astype(np.int64),axis=0,return_index=True)
+   idx=np.sort(idx)[:4096];xyz,rgb,sz=xyz[idx],rgb[idx],sz[idx]
+   params=car if which=="vehicle" else static
+   count=len(xyz)
+   additions=[T(xyz),T(np.tile([1.,0.,0.,0.],(count,1))),T(np.repeat(np.log(np.clip(sz*.8,.0008,.025))[:,None],3,1)),logit(rgb),T(np.full(count,-1.5))]
+   for p,a in zip(params,additions):
+    p.grad=None;p.data=torch.cat((p.detach(),a),dim=0)
+   return count
  assert 0<=generation<=3
  # Distinct experimental families; static geometry never optimized jointly
  # with a mistaken car depth. Learning rates and loss balance change by round.
@@ -142,6 +176,11 @@ def run(original,priors,field,poses,generation=0,resume=None):
    stop="DIAGNOSTIC_TARGET_REACHED";break
   restore(winner)
   for v in allp:v.requires_grad_(False)
+  grown={"static":0,"vehicle":0}
+  if generation==2 and round_id in (2,3):grown["static"]=grow("static")
+  if generation==3 and round_id in (2,3):
+   grown["vehicle"]=grow("vehicle");grown["static"]=grow("static")
+  sm0=sm.detach().clone();cm0=cm.detach().clone()
   factor=[1.,.3,.1,.03][round_id-1]
   if generation==0:groups=[{"params":[cam],"lr":.0005*factor}]
   elif generation==1:groups=[{"params":[veh],"lr":.001*factor},{"params":[cc,co],"lr":.002*factor}]
@@ -178,7 +217,7 @@ def run(original,priors,field,poses,generation=0,resume=None):
   cur=audit();delta=cur["means"]["full"]-best["means"]["full"]
   reg=sum(x["full"]<y["full"]-.005 for x,y in zip(cur["rows"],best["rows"]))
   accepted=delta>1e-5 and cur["validation"]["full"]>=best["validation"]["full"]-.002 and reg==0 and all(cur["means"][k]>=best["means"][k]-.001 for k in ("static","vehicle","hud"))
-  row={"round":round_id,"generation":generation,"family":family,"lr_factor":factor,"steps_total":steps,"seconds":time.monotonic()-tic,"candidate":cur["means"],"validation_full":cur["validation"]["full"],"delta_against_best":delta,"regressed_frames":reg,"accepted":accepted}
+  row={"round":round_id,"generation":generation,"family":family,"lr_factor":factor,"steps_total":steps,"seconds":time.monotonic()-tic,"candidate":cur["means"],"validation_full":cur["validation"]["full"],"delta_against_best":delta,"regressed_frames":reg,"accepted":accepted,"grown":grown}
   if accepted:best=cur;winner=snap()
   else:restore(winner)
   row["best_full"]=best["means"]["full"];history.append(row);print("AUTONOMOUS_ROUND "+json.dumps(row),flush=True)
@@ -186,7 +225,7 @@ def run(original,priors,field,poses,generation=0,resume=None):
  elif generation==3:stop="METHODS_EXHAUSTED"
  round_id=len(history)
  restore(winner)
- result={"scope":"actual CUDA static and canonical dynamic vehicle Gaussian fields with independent vector HUD; 24 sampled frames, 17 repeatedly audited development views, no native or unseen gameplay certification","initial":initial,"best":best,"history":history,"generation":generation,"family":family,"rounds":round_id,"steps":steps,"vehicle_gaussians":n,"static_gaussians":len(sm),"elapsed_s":time.monotonic()-start,"gpu":torch.cuda.get_device_name(0),"stop_reason":stop,"diagnostic_goal_reached":stop=="DIAGNOSTIC_TARGET_REACHED","native_goal_reached":False,"production_promoted":False,"reference_v6_full":0.6292889140559499,"beats_v6_mean":best["means"]["full"]>0.6292889140559499}
+ result={"scope":"actual CUDA static and canonical dynamic vehicle Gaussian fields with independent vector HUD; 24 sampled frames, 17 repeatedly audited development views, no native or unseen gameplay certification","initial":initial,"best":best,"history":history,"generation":generation,"family":family,"rounds":round_id,"steps":steps,"vehicle_gaussians":len(cm),"static_gaussians":len(sm),"elapsed_s":time.monotonic()-start,"gpu":torch.cuda.get_device_name(0),"stop_reason":stop,"diagnostic_goal_reached":stop=="DIAGNOSTIC_TARGET_REACHED","native_goal_reached":False,"production_promoted":False,"reference_v6_full":0.6292889140559499,"beats_v6_mean":best["means"]["full"]>0.6292889140559499}
  out=io.BytesIO()
  with zipfile.ZipFile(out,"w",compression=zipfile.ZIP_DEFLATED) as z:
   for i in range(N):
