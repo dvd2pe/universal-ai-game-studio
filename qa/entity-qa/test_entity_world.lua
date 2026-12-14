@@ -30,4 +30,13 @@ local blocked=E.spawn(w,"blocked","player",E.vec(5,0,-3),0);for i=1,60 do E.step
 local a,ap=make();local b,bp=make();for i=1,60 do E.update(a,1/60,{p={x=0,z=-1}})end;for i=1,30 do E.update(b,1/30,{p={x=0,z=-1}})end
 ok(a.tick==b.tick and near(ap.p.z,bp.p.z),"fixed-step determinism")
 ok(E.snapshot(w).entities.n.kind=="npc")
+for i=0,23 do
+ local a=i*math.pi/12
+ local e={p=E.vec(3,-2,7),yaw=a,pitch=a/2,roll=-a/3}
+ local p,q=E.transform(e,{p=E.vec(1,2,3),yaw=.2,pitch=.3,roll=.4})
+ ok(near((p.x-3)^2+(p.y+2)^2+(p.z-7)^2,14),"3D rigid transform")
+ ok(near(q.x^2+q.y^2+q.z^2+q.w^2,1),"unit quaternion")
+end
+local p3,q3=E.transform({p=E.vec(),yaw=0,pitch=math.pi/2,roll=0},{p=E.vec(0,0,-1)})
+ok(near(p3.y,1) and near(p3.z,0),"pitch")
 print("ENTITY_LOGIC_PASS "..n.." assertions")
