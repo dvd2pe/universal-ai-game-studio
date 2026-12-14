@@ -1,0 +1,1 @@
+Run geometry-first adaptive QA with authenticated project volume reuse, credit preflight, and no manual source handoff.
