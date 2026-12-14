@@ -1,0 +1,158 @@
+name: Modal actual dense multiview reconstruction
+on:
+  push:
+    branches: [qa/modal-auth-preflight-20261214]
+    paths: ['.github/workflows/modal-dense-geometry.yml']
+permissions:
+  contents: read
+concurrency:
+  group: modal-dense-geometry
+  cancel-in-progress: false
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: qa/entity-qa
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Validate credit headroom without exposing billing figures
+        run: |
+          set -e
+          test -n "$MODAL_TOKEN_ID" && test -n "$MODAL_TOKEN_SECRET"
+          pip install modal==1.7.0 cryptography==45.0.5 numpy==1.26.4
+          modal billing summary --for "this month" --json > "$RUNNER_TEMP/modal-billing.json"
+          python - <<'PY'
+          import json,decimal,os
+          d=json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"modal-billing.json")))
+          assert 0<=decimal.Decimal(d["metered_cost"])<25 and decimal.Decimal(d["billed_cost"])==0
+          print("CREDIT_HEADROOM_PASS")
+          PY
+      - name: Generate one-time in-run encryption key
+        run: |
+          python - <<'PY'
+          import os,pathlib
+          from cryptography.hazmat.primitives import serialization
+          from cryptography.hazmat.primitives.asymmetric import rsa
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])
+          key=rsa.generate_private_key(public_exponent=65537,key_size=3072)
+          (p/"handoff-public").mkdir()
+          (p/"handoff-public"/"public.pem").write_bytes(key.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo))
+          f=p/"handoff-private.pem"
+          f.write_bytes(key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption()))
+          f.chmod(0o600)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: handoff-public-key
+          path: ${{ runner.temp }}/handoff-public/public.pem
+          retention-days: 1
+      - name: Receive authenticated encrypted short-lived source handoff
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import os,json,time,base64,hashlib,urllib.request,urllib.error,urllib.parse,pathlib
+          from cryptography.hazmat.primitives import serialization,hashes
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          p=pathlib.Path(os.environ["RUNNER_TEMP"]); rid=os.environ["GITHUB_RUN_ID"]
+          url="https://api.github.com/repos/"+os.environ["GITHUB_REPOSITORY"]+"/contents/qa/modal-handoff/"+rid+".json?ref="+urllib.parse.quote("qa/modal-auth-preflight-20261214",safe="")
+          headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"private-qa-handoff"}
+          deadline=time.monotonic()+600
+          env=None
+          while time.monotonic()<deadline:
+           try:
+            with urllib.request.urlopen(urllib.request.Request(url,headers=headers),timeout=10) as r:
+             env=json.loads(base64.b64decode(json.load(r)["content"]))
+            break
+           except urllib.error.HTTPError as e:
+            if e.code!=404: raise SystemExit("HANDOFF_LOOKUP_FAILED")
+           except Exception:
+            raise SystemExit("HANDOFF_LOOKUP_FAILED")
+           time.sleep(3)
+          if env is None: raise SystemExit("HANDOFF_EXPIRED")
+          try:
+           key=serialization.load_pem_private_key((p/"handoff-private.pem").read_bytes(),password=None)
+           keybytes=key.decrypt(base64.b64decode(env["key"]),padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+           payload=json.loads(AESGCM(keybytes).decrypt(base64.b64decode(env["nonce"]),base64.b64decode(env["data"]),rid.encode()))
+           assert payload["run_id"]==rid and time.time()<payload["expires"]
+           assert set(payload["sources"])=={"original","geometry"}
+           resultkey=serialization.load_pem_public_key(payload["result_public_key"].encode())
+           assert resultkey.key_size>=3072
+           (p/"result-public.pem").write_text(payload["result_public_key"])
+           private=p/"private-input"; private.mkdir(mode=0o700)
+           for name,src in payload["sources"].items():
+            u=urllib.parse.urlparse(src["url"])
+            assert u.scheme=="https" and u.hostname.endswith(".oaiusercontent.com") and not u.username
+            assert 0<src["max_bytes"]<=50000000
+            with urllib.request.urlopen(urllib.request.Request(src["url"],headers={"User-Agent":"private-qa-source"}),timeout=45) as r:
+             final=urllib.parse.urlparse(r.geturl())
+             assert final.scheme=="https" and final.hostname.endswith(".oaiusercontent.com")
+             data=r.read(src["max_bytes"]+1)
+            assert len(data)<=src["max_bytes"] and hashlib.sha256(data).hexdigest()==src["sha256"]
+            (private/(name+".zip")).write_bytes(data)
+           print("PRIVATE_SOURCES_HASH_VERIFIED")
+          except Exception as e:
+           raise SystemExit("PRIVATE_HANDOFF_REJECTED_"+type(e).__name__)
+          finally:
+           (p/"handoff-private.pem").unlink(missing_ok=True)
+          PY
+      - name: Reconstruct dense static geometry on NVIDIA L4
+        run: |
+          cat > dense_app.py <<'PY'
+          import modal,io,zipfile,json,os
+          from pathlib import Path
+          app=modal.App("game-factory-actual-dense-reconstruction")
+          image=(modal.Image.from_registry("nvidia/cuda:12.4.1-devel-ubuntu22.04",add_python="3.11")
+           .apt_install("ffmpeg").pip_install("numpy==1.26.4","scipy==1.15.3","cupy-cuda12x==13.4.1","opencv-python-headless==4.11.0.86")
+           .add_local_file("qa/entity-qa/dense_plane_sweep.py","/root/dense_plane_sweep.py"))
+          @app.function(image=image,gpu="L4",cpu=2,memory=8192,timeout=240,startup_timeout=180,max_containers=1,scaledown_window=2,retries=0)
+          def dense(a,b):
+           from dense_plane_sweep import reconstruct
+           return reconstruct(a,b)
+          @app.local_entrypoint()
+          def main():
+           p=Path(os.environ["RUNNER_TEMP"]);src=p/"private-input"
+           r,cloud=dense.remote((src/"original.zip").read_bytes(),(src/"geometry.zip").read_bytes())
+           with zipfile.ZipFile(p/"dense-result.zip","w",compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr("report.json",json.dumps(r,indent=2));z.writestr("cloud.npy",cloud)
+           print("DENSE_GEOMETRY "+json.dumps({k:v for k,v in r.items() if k not in ("anchors","video_sha256")}),flush=True)
+          PY
+          timeout 440s modal run dense_app.py
+      - name: Seal private dense geometry
+        run: |
+          python - <<'PY'
+          import os,json,base64,pathlib
+          from cryptography.hazmat.primitives import hashes,serialization
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          p=pathlib.Path(os.environ["RUNNER_TEMP"]);key=serialization.load_pem_public_key((p/"result-public.pem").read_bytes())
+          k=AESGCM.generate_key(bit_length=256);nonce=os.urandom(12)
+          ct=AESGCM(k).encrypt(nonce,(p/"dense-result.zip").read_bytes(),os.environ["GITHUB_RUN_ID"].encode())
+          wrapped=key.encrypt(k,padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+          enc=lambda x:base64.b64encode(x).decode()
+          out=p/"sealed-result";out.mkdir()
+          (out/"result.json").write_text(json.dumps(dict(key=enc(wrapped),nonce=enc(nonce),data=enc(ct))))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sealed-dense-geometry
+          path: ${{ runner.temp }}/sealed-result/result.json
+          retention-days: 1
+      - name: Check billing and delete transient data
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/private-input" "$RUNNER_TEMP/dense-result.zip" "$RUNNER_TEMP/handoff-private.pem" "$RUNNER_TEMP/result-public.pem"
+          modal billing summary --for "this month" --json > "$RUNNER_TEMP/modal-post.json"
+          python - <<'PY'
+          import json,decimal,os
+          assert decimal.Decimal(json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"modal-post.json")))["billed_cost"])==0
+          print("ZERO_BILLED_COST_POSTCHECK")
+          PY
