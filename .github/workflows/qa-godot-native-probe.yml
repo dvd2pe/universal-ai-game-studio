@@ -1,0 +1,62 @@
+name: QA Godot recovered geometry native smoke
+on:
+  push:
+    branches: [qa/geometry-first-adaptive-085]
+    paths: ['.github/workflows/qa-godot-native-probe.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: qa/entity-qa
+          persist-credentials: false
+      - name: Fetch fixed portable Godot build
+        run: |
+          set -e
+          curl --fail --retry 2 --connect-timeout 15 --max-time 100 -L https://github.com/godotengine/godot-builds/releases/download/4.4.1-stable/Godot_v4.4.1-stable_linux.x86_64.zip -o "$RUNNER_TEMP/godot.zip"
+          unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP"
+          chmod +x "$RUNNER_TEMP/Godot_v4.4.1-stable_linux.x86_64"
+          "$RUNNER_TEMP/Godot_v4.4.1-stable_linux.x86_64" --version
+      - name: Render actual recovered 32-point fixture and verify framebuffer
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -e
+          p="$RUNNER_TEMP/native-probe"
+          mkdir -p "$p"
+          cp qa/entity-qa/godot-native-probe.gd "$p/main.gd"
+          cat > "$p/project.godot" <<'EOF'
+          config_version=5
+          [application]
+          config/name="Recovered geometry native probe"
+          [display]
+          window/size/viewport_width=480
+          window/size/viewport_height=245
+          [rendering]
+          renderer/rendering_method="gl_compatibility"
+          environment/defaults/default_clear_color=Color(0,0,0,1)
+          EOF
+          cat > "$p/scene_data.json" <<'EOF'
+          {"points":[[-3.701,1.7232,-9.7593,67,101,135],[-1.9939,2.497,-10.1145,91,134,174],[-11.4247,-0.9149,-14.4783,11,18,24],[-9.4797,-0.8144,-13.3363,14,27,35],[-8.1577,2.9886,-11.9753,10,13,13],[-7.3699,-0.4351,-11.3875,23,35,45],[-6.6931,0.9823,-10.6983,25,37,47],[-6.1196,-1.7247,-11.7615,94,132,167],[-5.6085,2.3912,-11.029,11,21,25],[-5.2547,2.2298,-10.5,14,16,18],[-4.655,1.5323,-9.9173,156,223,253],[-4.3235,0.9526,-9.9159,163,240,255],[-4.0746,-0.2069,-9.91,94,147,200],[-3.5441,0.6468,-10.7015,53,138,241],[-3.0829,2.8952,-10.4284,131,184,237],[-2.7048,3.6525,-9.9445,66,110,155],[-2.2478,3.7189,-10.6569,36,76,118],[-1.8784,2.7496,-9.9644,91,122,131],[-1.4553,0.5854,-10.7932,136,203,233],[-1.0323,2.4636,-10.8889,38,75,113],[-0.6145,2.6171,-10.4899,29,44,47],[-0.1284,2.4138,-11.0814,27,45,81],[0.6498,4.88,-12.9722,29,42,65],[1.7265,2.6577,-14.6702,17,32,55],[2.9157,1.2495,-12.0001,26,37,45],[3.6102,-0.2257,-4.6839,7,15,24],[4.8152,0.9611,-16.6513,25,37,42],[6.9703,-3.5019,-18.886,9,15,37],[9.8244,1.391,-23.2926,27,39,44],[12.8454,-5.8254,-27.312,27,38,53],[15.9015,1.4742,-27.4051,22,32,42],[19.3528,1.8282,-29.6279,15,24,44]],"cameras":[{"origin":[1.05166,0.03065,0.18477],"basis":[[0.99295,0.00967,-0.11812],[-0.00958,0.99995,0.00133],[0.11813,-0.00019,0.993]]}]}
+          EOF
+          timeout 45s xvfb-run -a "$RUNNER_TEMP/Godot_v4.4.1-stable_linux.x86_64" --path "$p" --rendering-method gl_compatibility --audio-driver Dummy --script res://main.gd -- --smoke
+          test -s "$p/native-smoke.png"
+      - name: Record actual workflow elapsed snapshot
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python qa/entity-qa/workflow_time_benchmark.py --output "$RUNNER_TEMP/workflow-time-benchmark.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: godot-native-smoke-evidence
+          path: |
+            ${{ runner.temp }}/native-probe/native-smoke.png
+            ${{ runner.temp }}/workflow-time-benchmark.json
+          retention-days: 7
