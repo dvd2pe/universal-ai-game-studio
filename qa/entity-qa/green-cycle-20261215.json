@@ -63,5 +63,15 @@
   "native_promoted": false,
   "eta_085": null,
   "eta_090": null,
-  "remaining": "Rebuild geometric priors, field and calibrated poses from matched reference sequence; evaluate actual native render independently. Do not equate reference match with replica SSIM."
+  "remaining": "Rebuild geometric priors, field and calibrated poses from matched reference sequence; evaluate actual native render independently. Do not equate reference match with replica SSIM.",
+  "recovered_source_validation": {
+    "scope": "Same 17 development frames against separately recovered video, not unseen scene or native render",
+    "before": 0.6214530228037435,
+    "seam": 0.6290979864565759,
+    "after": 0.6307329705065243,
+    "delta": 0.009279947702780884,
+    "improved_frames": 17,
+    "regressions_gt_005": 0,
+    "elapsed_s": 2.29178595
+  }
 }
