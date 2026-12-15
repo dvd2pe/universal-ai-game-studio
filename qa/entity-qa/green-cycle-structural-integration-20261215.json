@@ -1,0 +1,115 @@
+{
+  "date": "2026-12-15",
+  "scope": "Independent Godot 4.4.1 structural prototype tested in cloud sandbox; not original GTA physics, gameplay equivalence or new SSIM.",
+  "provenance": {
+    "environment": {
+      "faces": 25144,
+      "semantic_parts": 6,
+      "sha256": "08ea16c38001ed366fc1420e0a03e3b7a1890d88015fd585ac0593c5f044429c"
+    },
+    "vehicle": {
+      "faces": 9525,
+      "sha256": "c0d77363b89dfc652a421dd4340b06e65463a3df565c687eb1a49dfca4af29cf"
+    },
+    "prepare_s": 0.266855535,
+    "source_game_gd_sha256": "3dde2b5361d2eaffc46708674b2a07179aecaeb5cf47b63794baf080b56be507",
+    "private_delivery_zip_sha256": "eb13acb7b4fd4095500093bfdf8c540829845d8e934fb5ed404904b2fce90309",
+    "original_assets_acquired": false
+  },
+  "cycles": [
+    {
+      "passed": 16,
+      "total": 18,
+      "elapsed_s": 1.412307,
+      "failures": [
+        "mesh ray",
+        "exact replay"
+      ]
+    },
+    {
+      "passed": 18,
+      "total": 19,
+      "elapsed_s": 1.401429,
+      "mesh_ray_hits": 167,
+      "mesh_ray_count": 167,
+      "failures": [
+        "collision-event cooldown not reset"
+      ]
+    },
+    {
+      "passed": 19,
+      "total": 19,
+      "elapsed_s": 1.539657,
+      "repeat_max_delta": 2.75671482086182e-7
+    },
+    {
+      "passed": 20,
+      "total": 21,
+      "elapsed_s": 2.934426,
+      "active_drive_120s": false,
+      "moving_fraction": 0.5365277778,
+      "distance_proxy_units": 549.750489,
+      "reason": "proxy arena boundary intersects circular route; preserve passing structural checks"
+    },
+    {
+      "passed": 21,
+      "total": 21,
+      "elapsed_s": 2.245083,
+      "active_drive_120s": true,
+      "drive_ticks": 7200,
+      "drive_wall_s": 0.975653,
+      "moving_fraction": 0.9995833333,
+      "distance_proxy_units": 1190.124796,
+      "collision_hits": 0
+    }
+  ],
+  "tests": [
+    "recovered_mesh_parts",
+    "real_mesh_collision_ray",
+    "vehicle_mesh_import",
+    "walk_displacement",
+    "walk_animation",
+    "entered_vehicle",
+    "vehicle_displacement",
+    "wheel_animation",
+    "engine_audio_and_pitch",
+    "exit_guard_in_motion",
+    "collision_with_proxy_obstacle",
+    "mission_checkpoint",
+    "exit_vehicle",
+    "camera_follow",
+    "sixty_seconds_physics_ticks",
+    "deterministic_replay_1mm",
+    "steering_branch",
+    "alternate_input_branch",
+    "alternate_branch_stays_in_vehicle",
+    "active_drive_120s",
+    "endurance_finite_state"
+  ],
+  "graphical": {
+    "wall_s": 8.29,
+    "rendered_screenshots": 5,
+    "observed": [
+      "on foot",
+      "walk",
+      "enter",
+      "drive",
+      "steer"
+    ],
+    "renderer": "Mesa llvmpipe Compatibility",
+    "source_revision": "19/19, before endurance-only changes"
+  },
+  "limits": [
+    "Recovered environment triangles on collision layer 2, verified by rays; active physics uses separate proxy colliders on layer 1.",
+    "Procedural player, wheel, limb animations, audio and HUD. Dummy audio validates stream/pitch only.",
+    "Original map metric scale unknown; circular endurance test is not a GTA trajectory or continuous rendered video.",
+    "Godot ObjectDB cleanup warning; no original audio in reference.",
+    "No new SSIM; stable visual checkpoint 0.550205545 unchanged."
+  ],
+  "next": [
+    "Validate real road collision alignment and vehicle geometry",
+    "associate original authorized DFF/TXD/COL/IFP/SCM/audio with persistent IDs",
+    "replace proxy actor/animation/audio; test matched route",
+    "run synchronized 60s native visual/behavior comparison, then 120s"
+  ]
+}
