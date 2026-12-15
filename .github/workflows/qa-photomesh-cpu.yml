@@ -1,0 +1,66 @@
+name: QA PhotoMesh CPU texture baking
+on:
+  push:
+    branches: [qa/geometry-first-adaptive-085]
+    paths: ['.github/workflows/qa-photomesh-cpu.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      CUDA_VISIBLE_DEVICES: ''
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: qa/entity-qa
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Fetch and install pinned PhotoMesh source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/photomesh" "$RUNNER_TEMP/outputs"
+          sha=$(gh api repos/misa-rtx/PhotoMesh/commits/main --jq .sha)
+          echo "PHOTOMESH_SHA=$sha"
+          curl -fL --retry 2 --max-time 60 "https://codeload.github.com/misa-rtx/PhotoMesh/tar.gz/$sha" | tar -xz --strip-components=1 -C "$RUNNER_TEMP/photomesh"
+          pip install numpy==1.26.4 open3d-cpu==0.19.0 pillow==11.3.0 xatlas==0.0.11 opencv-python-headless==4.11.0.86 scipy trimesh
+          pip install --no-deps "$RUNNER_TEMP/photomesh"
+          python qa/entity-qa/geometry_tech_nonplanar.py fixture "$RUNNER_TEMP/fixture"
+          cp "$RUNNER_TEMP/fixture/sparse/"*.txt "$RUNNER_TEMP/fixture/"
+      - name: Actual multiview UV baking
+        run: |
+          timeout 150s python - <<'PY'
+          import json,os,time,pathlib,numpy as np
+          import photomesh
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])
+          t=time.perf_counter()
+          result=photomesh.map_texture(dataset_dir=str(p/"fixture"),mesh_name="plane.ply",texture_size=256,uv_method="xatlas",view_selector="closest_z",inpaint=True,color_match=False,output_dir=str(p/"outputs"))
+          atlas=np.asarray(result.atlas)
+          assert atlas.shape==(256,256,3) and np.isfinite(atlas).all() and atlas.std()>5
+          assert len(result.vertices)==len(result.uvs) and len(result.vertices)>100
+          r={"scope":"synthetic fixture only","seconds":time.perf_counter()-t,"atlas_shape":list(atlas.shape),"atlas_std":float(atlas.std()),"uv_vertices":len(result.vertices)}
+          (p/"outputs/receipt.json").write_text(json.dumps(r,indent=2))
+          print("PHOTOMESH_TEXTURE_PASS",json.dumps(r))
+          PY
+      - name: Record actual workflow timing snapshot
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/outputs"
+          python qa/entity-qa/workflow_time_benchmark.py --output "$RUNNER_TEMP/outputs/workflow-time-benchmark.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: photomesh-cpu
+          path: ${{ runner.temp }}/outputs/
+          retention-days: 7
