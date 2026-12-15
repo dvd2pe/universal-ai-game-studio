@@ -1,0 +1,27 @@
+name: QA GTA embed runtime
+on:
+  push:
+    branches: [qa/geometry-first-adaptive-085]
+    paths: ['.github/workflows/qa-gta-embed-runtime.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  public-runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: qa/entity-qa
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install Chromium
+        run: |
+          cd qa/entity-qa
+          npm install --no-save playwright@1.58.2
+          npx playwright install chromium
+      - name: Observe game startup and normal menu input
+        run: node qa/entity-qa/gta_embed_runtime_probe.cjs
