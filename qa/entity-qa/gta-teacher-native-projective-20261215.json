@@ -1,0 +1,68 @@
+{
+  "scope": "Native Godot 4.4.1 CPU llvmpipe fragment shader on reconstructed GTA static scene. 15 training RGB frames, 7 dev, 36 reused check views, poses calibrated on all 58. No original installation, full car, HUD, audio or new-view test. Timeline proximity for source selection. Not independent video-only.",
+  "plan_commit": "7ff2344dc1b5458f01923ef9b593773d8abe18c4",
+  "asset_discovery": {
+    "repo_searches": [
+      "dvd2pe/universal-ai-game-studio",
+      "jessicacarter9955/games",
+      "DavideIT/reskin",
+      "DavideIT/ai-operations-hub"
+    ],
+    "query": "gta vice city",
+    "hits": 0,
+    "local_original_installation_found": false,
+    "local_renderware_fixtures_only": true
+  },
+  "cycle1": {
+    "configurations": 3,
+    "rendered": 129,
+    "baseline_full": 0.5000151499228269,
+    "baseline_static": 0.7572668115633308,
+    "winner_full": 0.5502055452212915,
+    "winner_static": 0.8325307811513405,
+    "dev_static": 0.8287287636343861,
+    "improved_frames": 36,
+    "worst_delta": 0.039674190118612285,
+    "regressions_gt_01": 0,
+    "prep_s": 1.979854439,
+    "render_s": 9.081,
+    "eval_s": 6.872054305000347,
+    "accepted": true
+  },
+  "cycle2": {
+    "rendered": 86,
+    "configurations": 2,
+    "static_scores": [
+      0.8225476227577677,
+      0.41861085257941166
+    ],
+    "regressions_gt_01": [
+      22,
+      36
+    ],
+    "render_s": 10.648,
+    "eval_s": 6.719823747000191,
+    "accepted": false
+  },
+  "cycle3": {
+    "rendered": 43,
+    "configurations": 1,
+    "method": "force supplementary geometry behind primary in reversed-Z depth test, diagnostic fallback only; not physically accurate occlusion for free navigation",
+    "baseline_static": 0.8325307811513405,
+    "static": 0.8355921051911303,
+    "full": 0.5524510662112612,
+    "dev_static": 0.8329127454554951,
+    "improved_frames": 34,
+    "worst_delta": -0.0006602639535091548,
+    "regressions_gt_01": 0,
+    "render_s": 8.166,
+    "eval_s": 5.907628726999974,
+    "accepted_with_existing_tolerance": true
+  },
+  "strict_no_regression_policy": "two frames have small negative delta in final candidate, so retain cycle1 as strict no-regression checkpoint and cycle3 as tolerant diagnostic candidate, no overwrite.",
+  "total_measured_s": 49.374361218000516,
+  "bridge": false,
+  "gpu": false,
+  "original_gta_equivalence": false,
+  "eta": null
+}
