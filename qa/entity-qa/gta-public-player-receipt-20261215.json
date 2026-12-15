@@ -1,0 +1,38 @@
+{
+  "scope": "Public player access diagnostics only. No resource body export, no offline mirror, no bypass of access restrictions.",
+  "run_id": 49510454142,
+  "results": [
+    {
+      "site": "Minijuegos page",
+      "job_id": 152423533020,
+      "http": 403,
+      "elapsed_log_s": 53.46369,
+      "player_verified": false
+    },
+    {
+      "site": "Minijuegos embed",
+      "job_id": 152423533283,
+      "http": 403,
+      "elapsed_log_s": 43.1790594,
+      "player_verified": false
+    },
+    {
+      "site": "Miniplay page",
+      "job_id": 152423532668,
+      "http": 200,
+      "elapsed_log_s": 61.5553922,
+      "canvas_observed": false,
+      "wasm_response": false,
+      "renderware_response": false,
+      "player_verified": false,
+      "observed_error": "Cannot read properties of undefined (reading 'consents')"
+    }
+  ],
+  "diagnostic_execution_pass": 3,
+  "gameplay_pass": 0,
+  "mirror_pass": 0,
+  "asset_acquisition_pass": 0,
+  "bridge": false,
+  "limitation": "Workflow success is diagnostic completion only. No authorization to reproduce service established. Minijuegos terms restrict reproduction absent authorization or applicable legal permission.",
+  "next": "Authorized source installation or provider-approved export. Normal interactive player use can be tested independently; do not bypass explicit access denial."
+}
