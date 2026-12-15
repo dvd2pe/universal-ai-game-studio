@@ -1,9 +1,9 @@
 """Synthetic canonical object gsplat qualification, not GTA SSIM. Bounded L4 probe."""
 import modal
 app=modal.App("car-canonical-gsplat-qualification")
-image=(modal.Image.debian_slim(python_version="3.11")
-       .pip_install("torch==2.5.1","torchvision==0.20.1",extra_index_url="https://download.pytorch.org/whl/cu121")
-       .pip_install("gsplat==1.5.3","ninja"))
+image=(modal.Image.debian_slim(python_version="3.10")
+       .pip_install("torch==2.4.0","torchvision==0.19.0",extra_index_url="https://download.pytorch.org/whl/cu121")
+       .pip_install("https://github.com/nerfstudio-project/gsplat/releases/download/v1.5.3/gsplat-1.5.3%2Bpt24cu121-cp310-cp310-linux_x86_64.whl","numpy==1.26.4"))
 @app.function(image=image,gpu="L4",timeout=120,retries=0,scaledown_window=2)
 def qualify():
     import torch,time,json
