@@ -1,0 +1,135 @@
+{
+  "scope": "Recovered GTA rear-view vehicle, frames 0..28, eight train/four dev/17 reused check; fixed historical ROI includes some context; diagnostic not full free-view car. No bridge or GPU.",
+  "baseline": {
+    "dev": 0.5597350819486829,
+    "check": 0.545563512482829
+  },
+  "rgbd": {
+    "configurations": 18,
+    "elapsed_s": 5.671273084,
+    "check": 0.7300077572533218,
+    "worst_delta": -0.24495383147592759,
+    "improved": 13,
+    "accepted": false,
+    "relative_pnp": {
+      "matches": 18517,
+      "inliers": 17413,
+      "median_of_pair_median_px": 0.18455964653106216
+    }
+  },
+  "flow": {
+    "configurations": 54,
+    "elapsed_s": 0.883992714,
+    "check": 0.7279956355790169,
+    "worst_delta": -0.2422689287995199,
+    "accepted": false,
+    "initial_cache_error_fixed": true
+  },
+  "cotracker": {
+    "run": 49501051707,
+    "artifact": 16858699209,
+    "commit": "82e02e8029753ad4ef13cf06be7f4fc5facdda4d",
+    "frames": 8,
+    "queries": 36,
+    "visible": 284,
+    "total": 288,
+    "inference_s": 3.729228487,
+    "total_s": 4.022037505,
+    "accuracy_ground_truth": false
+  },
+  "sam2": {
+    "run": 49501215139,
+    "artifact": 16859951825,
+    "commit": "2b90b9f5ceec907a1c18123530e92e794ad901a4",
+    "frames": 8,
+    "inference_s": 15.42057946,
+    "total_s": 16.410495379,
+    "temporal_warp_iou_before": 0.9340760928064292,
+    "after": 0.9429823275082877,
+    "point_inclusion_before": 0.897887323943662,
+    "point_inclusion_after": 0.9894366197183099,
+    "predicted_mask_confidence": 0.9680732935667038,
+    "accuracy_ground_truth": false,
+    "first_transfer_failure": "iopath wheel unavailable; built wheel in retry"
+  },
+  "masked_mesh": {
+    "configurations": 48,
+    "eligible_dev": 30,
+    "elapsed_s": 3.680748612,
+    "check": 0.6970207819921681,
+    "worst_delta": -0.22503942716350517,
+    "improved": 12,
+    "accepted": false,
+    "points": 486,
+    "inliers": 471,
+    "median_of_pair_median_px": 0.13092575242483953,
+    "triangles_per_view": [
+      9501,
+      9412,
+      9226,
+      9273,
+      9275,
+      9280,
+      9247,
+      11095
+    ],
+    "invalid_baseline_shadowing_fixed_and_rerun": true
+  },
+  "sampling": {
+    "scope": "2D interpolation, extra training frames explicitly change input budget, no exact dev/check RGB used for synthesis; no 3D claim",
+    "configurations": 36,
+    "unique": 27,
+    "total_s": 1.237344873,
+    "rows": [
+      {
+        "training": 8,
+        "check": 0.7493120452714102,
+        "min": 0.2606211972548762
+      },
+      {
+        "training": 22,
+        "check": 0.8911840155592299,
+        "min": 0.5559647663678633
+      },
+      {
+        "training": 36,
+        "check": 0.9002162168158866,
+        "min": 0.4987567862369114,
+        "frames_ge_090": 12
+      }
+    ],
+    "last_sampling_duplicate": true
+  },
+  "native_godot": {
+    "scope": "isolated rear-view masked RGBD geometry only, black background, nearest training texture, fixed historical ROI",
+    "renders": 63,
+    "configurations": 3,
+    "triangles_total": 76309,
+    "export_s": 0.396650587,
+    "render_s": 2.641,
+    "eval_s": 1.738354308,
+    "winner_dev": 0.5366675771006872,
+    "check": 0.4481084099711374,
+    "coverage": 0.8051787916152897,
+    "check_min": 0.1731041992583462,
+    "frames_ge_085": 0,
+    "qualified": false
+  },
+  "modal": {
+    "run": 49501051707,
+    "job": 152391318005,
+    "read_only": true,
+    "metered_cost_usd": 1.66873014,
+    "billed_cost_usd": 0,
+    "conservative_guard_pass": true,
+    "gpu_started": false
+  },
+  "stable_native_car_promoted": false,
+  "eta_085": null,
+  "eta_090": null,
+  "limitations": [
+    "Elapsed stage measurements exclude failed attempts and transfer latency; no full wall-time forecast.",
+    "SAM2 temporal warp IoU and CoTracker visibility are not annotated accuracy.",
+    "The 2D sampling score cannot qualify native 3D reconstruction. All 3D candidates remain below acceptance; stable historical baseline preserved."
+  ]
+}
