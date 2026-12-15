@@ -1,0 +1,67 @@
+{
+  "scope": "Decoded V6 24-frame comparison, 6 training / 1 validation / 17 reused development frames; diagnostic only, not native or independent final test.",
+  "reference_recovery": {
+    "source_sha256": "fd699bb060821997b2ed4b7a5e0e21465e6e8454075e4deefd772011c2b1556f",
+    "source_frames": 2375,
+    "source_fps": 25,
+    "first_index": 1737,
+    "offset_seconds": 69.48,
+    "stride": 25,
+    "count": 24,
+    "reference_match_ssim_mean": 0.9725155426246112,
+    "reference_match_ssim_min": 0.9698350766270664,
+    "elapsed_s": 7.52858304,
+    "exact_original_archive": false
+  },
+  "mesh_inventory": {
+    "components": 48,
+    "vertices": 53906,
+    "faces": 40000
+  },
+  "diagnostics": {
+    "raw": 0.6210441270214592,
+    "seam": 0.6286216543150934,
+    "retained": 0.6300839941766307,
+    "cycles": [
+      {
+        "method": "training-only fixed residual flow",
+        "configurations": 36,
+        "elapsed_s": 2.089724752,
+        "before": 0.6286216543150934,
+        "after": 0.6300839941766307,
+        "validation_before": 0.6933072833310218,
+        "validation_after": 0.6942397002456703,
+        "params": [
+          "median",
+          6,
+          10,
+          0.5
+        ],
+        "improved_frames": 17,
+        "regressed_frames_gt_005": 0,
+        "accepted": true
+      },
+      {
+        "method": "temporal residual flow interpolation",
+        "configurations": 36,
+        "elapsed_s": 2.742052264,
+        "before": 0.6300839941766307,
+        "after": 0.6300839941766307,
+        "accepted": false,
+        "note": "first attempt failed on map dtype, corrected before measured rerun; failure time not captured"
+      },
+      {
+        "method": "low-frequency bounded color offset",
+        "configurations": 24,
+        "elapsed_s": 1.31641242,
+        "before": 0.6300839941766307,
+        "after": 0.6300118617232184,
+        "accepted": false
+      }
+    ]
+  },
+  "native_promoted": false,
+  "eta_085": null,
+  "eta_090": null,
+  "remaining": "Rebuild geometric priors, field and calibrated poses from matched reference sequence; evaluate actual native render independently. Do not equate reference match with replica SSIM."
+}
