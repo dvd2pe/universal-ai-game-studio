@@ -1,0 +1,96 @@
+{
+  "scope": "CPU reconstruction on recovered GTA gameplay, no bridge, no GPU; not a native Godot game or certification against V6",
+  "views": 58,
+  "resolution": [
+    480,
+    245
+  ],
+  "source": {
+    "first_frame": 1737,
+    "stride": 10
+  },
+  "sfm": {
+    "elapsed_s": 18.219867295,
+    "registered": 58,
+    "pairs": 317,
+    "tracks": 2701,
+    "tracks_3plus": 1986,
+    "points": 1455,
+    "heldout_pnp_inliers": 3447,
+    "heldout_pnp_total": 4298,
+    "heldout_pnp_median_px": 0.33796128424848415,
+    "arbitrary_global_scale": true
+  },
+  "ba": {
+    "elapsed_s": 7.439575717999986,
+    "train_observations": 18235,
+    "holdout_observations": 3914,
+    "holdout_used_for_initialization": true,
+    "excluded_initial_outliers": 3936,
+    "before": 0.3558960415687446,
+    "cycles": [
+      {
+        "seconds": 4.837233761,
+        "median_px": 0.3079831584069657
+      },
+      {
+        "seconds": 2.316389936,
+        "median_px": 0.3020009676870742
+      },
+      {
+        "seconds": 0.144566306,
+        "median_px": 0.30191973376269676
+      }
+    ],
+    "after": 0.30191973376269676,
+    "p90_before": 1.301833604048117,
+    "p90_after": 1.0399663102839842
+  },
+  "dense": {
+    "elapsed_s": 21.370097372,
+    "raw_points": 59070,
+    "retained_points": 45198,
+    "configurations": 12,
+    "train_views": 15,
+    "dev_views": 7,
+    "check_views": 7,
+    "geometry_calibrated_with_all_views": true,
+    "check_static_before": 0.6231952867772567,
+    "check_static_after": 0.7516325928153904,
+    "check_full_before": 0.5235940451410748,
+    "check_full_after": 0.6224077476759365,
+    "check_coverage_before": 0.24814228748654976,
+    "check_coverage_after": 0.8109808034866582
+  },
+  "hole_interpolation": {
+    "elapsed_s": 8.227495139,
+    "configurations": 12,
+    "check_views": 15,
+    "check_full_before": 0.6235808140922996,
+    "check_full_after": 0.6431129392928135,
+    "check_static_before": 0.7472017500854163,
+    "check_static_after": 0.7654196603616675,
+    "params": {
+      "neighbors": 8,
+      "power": 2,
+      "depth_weight": 0,
+      "blur": 0.35
+    },
+    "check_rgb_not_used_for_parameter_selection": true,
+    "geometry_calibrated_with_all_views": true
+  },
+  "total_measured_cpu_stage_seconds": 55.25703552399999,
+  "gate_global_pose": true,
+  "metric_scale": false,
+  "vehicle_and_hud": false,
+  "godot_native": false,
+  "ssim_085": false,
+  "ssim_090": false,
+  "eta_085": null,
+  "eta_090": null,
+  "limitations": [
+    "Different check splits across dense and interpolation stages; do not compare scores across them as if identical.",
+    "CPU point renderer omits vehicle and HUD. Hole interpolation is not new measured geometry.",
+    "No independent unseen gameplay scene or metric scale. Code and binary checkpoints produced locally; this commit records benchmark measurements only."
+  ]
+}
