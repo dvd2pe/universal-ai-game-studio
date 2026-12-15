@@ -20,12 +20,17 @@ jobs:
           echo "f47e0d21fee84c3c1f56adfe5feb1c328f83df9e4fe26f2616a5392b9b710b45  $out/bob.jar" | sha256sum -c
           test -x "$JAVA_HOME_25_X64/bin/java"
           "$JAVA_HOME_25_X64/bin/java" -jar "$out/bob.jar" --version
-          "$JAVA_HOME_25_X64/bin/jlink" --module-path "$JAVA_HOME_25_X64/jmods" --add-modules ALL-MODULE-PATH --strip-debug --no-header-files --no-man-pages --compress zip-6 --output "$RUNNER_TEMP/java25"
+          # Package the installed, already executed Java distribution without relying on jmods.
+          jhome="$(readlink -f "$JAVA_HOME_25_X64")"
+          mkdir -p "$RUNNER_TEMP/java25"
+          cp -a "$jhome/." "$RUNNER_TEMP/java25/"
           "$RUNNER_TEMP/java25/bin/java" -jar "$out/bob.jar" --version
           tar -C "$RUNNER_TEMP" -czf "$out/java25.tar.gz" java25
+          split -b 100M "$out/java25.tar.gz" "$out/java25.part."
+          rm "$out/java25.tar.gz"
           # Publicly distributed licensed fonts only. Keep the package copyright notices.
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends fonts-dejavu-core fonts-liberation
+          # Fonts already installed on the standard runner; verify their inventory.
+          test -d /usr/share/fonts/truetype
           mkdir -p "$out/fonts"
           for p in /usr/share/fonts/truetype/dejavu /usr/share/fonts/truetype/liberation /usr/share/fonts/truetype/liberation2; do
             if test -d "$p"; then cp -r "$p" "$out/fonts/"; fi
@@ -58,7 +63,7 @@ jobs:
         with:
           name: public-defold-java-fonts
           path: |
-            ${{ runner.temp }}/toolchain/java25.tar.gz
+            ${{ runner.temp }}/toolchain/java25.part.*
             ${{ runner.temp }}/toolchain/fonts/
             ${{ runner.temp }}/toolchain/SHA256SUMS
           retention-days: 1
