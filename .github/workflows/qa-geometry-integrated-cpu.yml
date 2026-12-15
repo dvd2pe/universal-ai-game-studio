@@ -1,0 +1,89 @@
+name: QA integrated OpenMVS VTK Godot CPU
+on:
+  push:
+    branches: [qa/geometry-first-adaptive-085]
+    paths: ['.github/workflows/qa-geometry-integrated-cpu.yml','qa/entity-qa/godot_triangle_chain_probe.gd','qa/entity-qa/geometry_vtk_optimize.py']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  chain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      VTK_SMP_MAX_THREADS: '2'
+      LIBGL_ALWAYS_SOFTWARE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: qa/entity-qa
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 49492440334
+          name: geometry-tech-openmvs
+          path: ${{ runner.temp }}/openmvs
+      - name: Transform OpenMVS artifact with real VTK optimizer
+        run: |
+          set -e
+          pip install numpy==1.26.4 trimesh==4.6.13 vtk==9.6.2
+          src="$RUNNER_TEMP/openmvs/scene_mesh.ply"
+          test -s "$src"
+          python qa/entity-qa/geometry_vtk_optimize.py "$src" "$RUNNER_TEMP/vtk"
+          mkdir -p "$RUNNER_TEMP/project" "$RUNNER_TEMP/outputs"
+          python - <<'PY'
+          import json,os,numpy as np
+          from pathlib import Path
+          p=Path(os.environ["RUNNER_TEMP"])
+          z=np.load(p/"vtk/decimate-0.50.npz")
+          v,f=z["vertices"],z["faces"]
+          assert len(f)>100 and np.isfinite(v).all()
+          r=json.loads((p/"vtk/vtk-candidates.json").read_text())
+          assert len(f)<=r["source_triangles"]*.51
+          (p/"project/mesh.json").write_text(json.dumps({"vertices":v.tolist(),"faces":f.tolist()}))
+          (p/"outputs/vtk-candidates.json").write_text(json.dumps(r,indent=2))
+          print("OPENMVS_VTK_CHAIN_PASS",r["source_triangles"],len(f))
+          PY
+      - name: Native triangle rendering in Godot Compatibility
+        run: |
+          set -e
+          p="$RUNNER_TEMP/project"
+          curl -fL --retry 2 --max-time 100 https://github.com/godotengine/godot-builds/releases/download/4.4.1-stable/Godot_v4.4.1-stable_linux.x86_64.zip -o "$RUNNER_TEMP/godot.zip"
+          unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP"
+          g="$RUNNER_TEMP/Godot_v4.4.1-stable_linux.x86_64"
+          chmod +x "$g"
+          cp qa/entity-qa/godot_triangle_chain_probe.gd "$p/main.gd"
+          cat > "$p/project.godot" <<'EOF'
+          config_version=5
+          [application]
+          config/name="OpenMVS VTK native triangle chain"
+          [display]
+          window/size/viewport_width=320
+          window/size/viewport_height=240
+          [rendering]
+          renderer/rendering_method="gl_compatibility"
+          environment/defaults/default_clear_color=Color(0,0,0,1)
+          EOF
+          timeout 45s xvfb-run -a "$g" --path "$p" --rendering-method gl_compatibility --audio-driver Dummy --script res://main.gd
+          test -s "$p/native-mesh.png"
+          cp "$p/native-mesh.png" "$RUNNER_TEMP/outputs/"
+      - name: Record actual workflow timing snapshot
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/outputs"
+          python qa/entity-qa/workflow_time_benchmark.py --output "$RUNNER_TEMP/outputs/workflow-time-benchmark.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: integrated-geometry-chain
+          path: ${{ runner.temp }}/outputs/
+          retention-days: 7
