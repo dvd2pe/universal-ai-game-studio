@@ -1,0 +1,82 @@
+{
+  "date": "2026-12-15",
+  "scope": "Godot native 23-second calibrated-camera replay, 15 training RGB, 7 dev and 36 reused check views; pose fit includes all58, no interactive replica. Road plane background-only artificial depth priority, not physically verified geometry. Approximate overlapping ROIs.",
+  "driving": {
+    "run": 49527235058,
+    "elapsed_s": 366.526,
+    "verified_by_screenshots": [
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      25,
+      26
+    ],
+    "observed": "entry, acceleration, steering, vehicle movement, crash, hospital respawn",
+    "first_vehicle_frame_s": 93.496,
+    "drive_command_hold_wall_s": 60,
+    "drive_probes": 6,
+    "continuous_video": false,
+    "resources_http_200": {
+      "wasm": 1,
+      "mp3": 92,
+      "ifp": 1,
+      "txd": 24,
+      "dff": 120
+    },
+    "errors": 0,
+    "asset_acquisition": false
+  },
+  "baseline": {
+    "full": 0.5502055452212915,
+    "static": 0.8325307811513405,
+    "car_roi": 0.14466349266658354,
+    "hud_roi": 0.13928627396411009
+  },
+  "cycles": [
+    {
+      "name": "background plane",
+      "renders": 172,
+      "configs": 4,
+      "render_s": 14.574,
+      "eval_s": 7.59947,
+      "chosen_dev_height": 2,
+      "check": {
+        "full": 0.579947431495549,
+        "static": 0.8562668925344398,
+        "car_roi": 0.16610634394838378,
+        "hud_roi": 0.19537697828834125
+      },
+      "regressions_full": 4,
+      "regressions_static": 9,
+      "accepted": false
+    },
+    {
+      "name": "ROI guarded background plane",
+      "renders": 172,
+      "configs": 4,
+      "render_s": 15.264,
+      "eval_s": 7.529958,
+      "chosen_dev_height": 6,
+      "check": {
+        "full": 0.554015440115609,
+        "static": 0.83253078115134,
+        "car_roi": 0.16293905309943357,
+        "hud_roi": 0.13928627396411009
+      },
+      "regressions_full": 9,
+      "regressions_static": 0,
+      "accepted": false
+    }
+  ],
+  "accepted_checkpoint_unchanged": true,
+  "render_eval_total_s": 44.967428,
+  "goal": "60-120s controllable native gameplay SSIM >= .90",
+  "next": "Prefer actual object geometry/authorized asset import; distinguish missing depth from black material using native depth coverage, stop blind shader fallback tuning."
+}
