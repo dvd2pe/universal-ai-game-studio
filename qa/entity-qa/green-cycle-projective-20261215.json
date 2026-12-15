@@ -1,0 +1,44 @@
+{
+  "scope": "Recovered gameplay, 480x245. Geometry calibrated with all 58 views. Only training RGB used for projective color; fixed dev/check split. Dynamic diagnostic is 2D interpolation, not a native car/HUD or gameplay.",
+  "train_views": 15,
+  "dev_views": 7,
+  "check_views": 36,
+  "metrics": [
+    "full",
+    "static_fixed_roi",
+    "car_broad_roi",
+    "hud_fixed_roi"
+  ],
+  "baseline": [
+    0.5768632207883673,
+    0.7272260952571541,
+    0.37938473019224245,
+    0.3387593777454654
+  ],
+  "projective": [
+    0.6933530877170097,
+    0.9192202903494717,
+    0.3859117468762153,
+    0.3469204313183184
+  ],
+  "dynamic_diagnostic": [
+    0.8566979760002033,
+    0.921958704025029,
+    0.7236717577164391,
+    0.8025774149335811
+  ],
+  "configs": 18,
+  "selected": [
+    0.4,
+    4,
+    30
+  ],
+  "total_s": 10.846590642,
+  "search_s": 2.890703586,
+  "projection_build_s": 1.319367292,
+  "projection_cache_s": 0.783904079,
+  "dynamic_s": 4.365369287,
+  "absolute_scale_verified": false,
+  "native_full_scene_verified": false,
+  "eta_090": null
+}
