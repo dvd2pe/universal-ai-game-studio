@@ -32,7 +32,7 @@ jobs:
           sha=$(gh api repos/misa-rtx/PhotoMesh/commits/main --jq .sha)
           echo "PHOTOMESH_SHA=$sha"
           curl -fL --retry 2 --max-time 60 "https://codeload.github.com/misa-rtx/PhotoMesh/tar.gz/$sha" | tar -xz --strip-components=1 -C "$RUNNER_TEMP/photomesh"
-          pip install numpy==1.26.4 open3d-cpu==0.19.0 pillow==11.3.0 xatlas==0.0.11 opencv-python-headless==4.11.0.86 scipy trimesh
+          pip install numpy==1.26.4 open3d-cpu==0.19.0 pillow==11.3.0 xatlas==0.0.11 opencv-python-headless==4.11.0.86 scipy trimesh color-matcher
           pip install --no-deps "$RUNNER_TEMP/photomesh"
           python qa/entity-qa/geometry_tech_nonplanar.py fixture "$RUNNER_TEMP/fixture"
           cp "$RUNNER_TEMP/fixture/sparse/"*.txt "$RUNNER_TEMP/fixture/"
