@@ -1,0 +1,98 @@
+{
+  "scope": "Recovered GTA data. Reused 36 check views; geometry calibration uses all views. Not unseen-scene qualification. No bridge or GPU.",
+  "photoMesh": {
+    "run": 49494417187,
+    "job": 152368712023,
+    "fixture_pass": true,
+    "elapsed_s": 6.29644687199999,
+    "atlas": [
+      256,
+      256,
+      3
+    ],
+    "gta_pass": false
+  },
+  "transfer": {
+    "wheels_run": 49494779890,
+    "runtime_run": 49495521712
+  },
+  "fastSimplification": {
+    "triangles_before": 76540,
+    "triangles_after": 38268,
+    "static_before": 0.9289152832048639,
+    "static_after": 0.9291688254341507,
+    "elapsed_s": 7.180985009000096,
+    "accepted": true
+  },
+  "embree": {
+    "static": 0.9291697459874695,
+    "elapsed_s": 4.081305450999935,
+    "accepted": false,
+    "gta_functional": true
+  },
+  "pyMeshLab": {
+    "triangles_before": 38268,
+    "triangles_after": 25531,
+    "static_before": 0.9291688254341507,
+    "static_after": 0.9291688254341507,
+    "elapsed_s": 5.358651698999893,
+    "accepted": true
+  },
+  "xatlas": {
+    "uv_vertices": 93201,
+    "degenerate_uv_faces_removed": 8,
+    "remaining_degenerate": 0,
+    "uv_s": 31.43382455599999,
+    "texture_candidates": 3,
+    "texture_benchmark_total_s": 29.492439333999755,
+    "static_hybrid": 0.7863500342278855,
+    "static_ray_coverage": 0.49065656202399727,
+    "accepted": false
+  },
+  "openmvs": {
+    "initial_static": 0.9398191976176314,
+    "initial_accepted": false,
+    "initial_elapsed_s": 8.567377149000095,
+    "adaptive_static": 0.9398459265112,
+    "adaptive_elapsed_s": 7.98914496999987,
+    "adaptive_accepted": false,
+    "conservative_static": 0.94026755820705,
+    "conservative_full": 0.7078830908873923,
+    "delta_static": 0.011098319926670661,
+    "worst_static_delta": -0.009365717311997868,
+    "regressions_gt_01": 0,
+    "conservative_elapsed_s": 8.323724143000163,
+    "accepted_diagnostic": true
+  },
+  "godot": {
+    "frames": 36,
+    "static_mesh_only": true,
+    "attempts": [
+      {
+        "static": 0.18736343023721513,
+        "full": 0.175551931396478
+      },
+      {
+        "static": 0.01591842592650216,
+        "full": 0.06245951550949121
+      },
+      {
+        "static": 0.7551062092384967,
+        "full": 0.49832799589637017,
+        "seam_leveling_disabled": true
+      }
+    ],
+    "native_game_qualified": false
+  },
+  "pending": [
+    "Open3D on GTA",
+    "PhotoMesh on GTA",
+    "TexRecon on GTA",
+    "GDGS on GTA",
+    "Video Depth Anything on GTA",
+    "Mitsuba on GTA",
+    "four CUDA/licensing constrained tools"
+  ],
+  "eta_native_085": null,
+  "eta_native_090": null
+}
