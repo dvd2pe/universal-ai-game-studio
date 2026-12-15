@@ -1,0 +1,37 @@
+{
+  "date": "2026-12-15",
+  "scope": "Godot native camera replay diagnostic, 23s, not gameplay. 15 training RGB, 7 dev, 36 reused check views; poses fitted all 58. Broad overlapping car/HUD masks.",
+  "render_count": 258,
+  "configs": 6,
+  "render_s": 22.856,
+  "evaluation_s": 11.212679394000133,
+  "baseline": {
+    "full": 0.5502055452212915,
+    "static": 0.8325307811513405,
+    "car_roi": 0.14466349266658354,
+    "hud_roi": 0.13928627396411009
+  },
+  "candidate": {
+    "full": 0.5502515210148222,
+    "static": 0.8325565156333344,
+    "car_roi": 0.144710117735873,
+    "hud_roi": 0.13939128135307544
+  },
+  "candidate_config": {
+    "count": 6,
+    "tol": 0.4,
+    "temporal_exponent": 1.5,
+    "gain": 2000
+  },
+  "regressions": {
+    "full": 9,
+    "static": 7
+  },
+  "accepted": false,
+  "reason": "Insufficient delta and frame regressions; preserve previous stable checkpoint. Prioritize actual independent vehicle and HUD geometry/logic rather than shader tuning.",
+  "target": {
+    "seconds": 60,
+    "ssim": 0.9
+  },
+  "next": "Inspect public driving probe and qualify authorized complete reference data; no unauthorized mirror."
+}
