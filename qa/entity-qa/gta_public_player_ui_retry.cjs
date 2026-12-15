@@ -28,9 +28,10 @@ const hash=b=>crypto.createHash('sha256').update(b).digest('hex');
  // Prefer privacy-preserving consent choices, only using presented buttons.
  await clickNormal([/^(reject all|decline all|reject optional|continue without accepting|reject|no thanks|do not consent)$/i],'consent');
  await page.waitForTimeout(2500);
+ await clickNormal([/^close$/i],'dismiss-visible-dialog');
  for(let i=0;i<2;i++){
-  const clicked=await clickNormal([/^(play|play now|play game|start game|start|jugar|jugar ahora)$/i],'play');
-  if(!clicked)break;await page.waitForTimeout(12000);
+  const clicked=await clickNormal([/^Grand Theft Auto: Vice City\s+PLAY NOW$/i,/^(play|play now|play game|start game|start|jugar|jugar ahora)$/i],'play');
+  if(!clicked)break;await page.waitForTimeout(20000);
  }
  report.pages=[];
  for(const p of context.pages()){
