@@ -1,0 +1,30 @@
+name: Ciclo verde - Depth Anything metric runtime
+on:
+  push:
+    branches: [qa/stack-all-green]
+    paths: ['.github/workflows/stack-metric-depth.yml']
+permissions:
+  contents: read
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Fetch public metric Small model and source for offline private use
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/metric"
+          cd "$RUNNER_TEMP/metric"
+          commit=$(curl -fsSL --retry 2 https://api.github.com/repos/DepthAnything/Depth-Anything-V2/commits/main | python -c 'import json,sys; print(json.load(sys.stdin)["sha"])')
+          revision=$(curl -fsSL --retry 2 https://huggingface.co/api/models/depth-anything/Depth-Anything-V2-Metric-VKITTI-Small | python -c 'import json,sys; print(json.load(sys.stdin)["sha"])')
+          [[ "$commit" =~ ^[0-9a-f]{40}$ && "$revision" =~ ^[0-9a-f]{40}$ ]]
+          curl -fL --retry 2 --max-time 180 -o source.tar.gz "https://codeload.github.com/DepthAnything/Depth-Anything-V2/tar.gz/$commit"
+          curl -fL --retry 2 --max-time 180 -o metric.pth "https://huggingface.co/depth-anything/Depth-Anything-V2-Metric-VKITTI-Small/resolve/$revision/depth_anything_v2_metric_vkitti_vits.pth"
+          printf '%s\n%s\n' "$commit" "$revision" > revisions.txt
+          sha256sum source.tar.gz metric.pth > SHA256SUMS
+          cat revisions.txt SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: metric-small-public-runtime
+          path: ${{ runner.temp }}/metric/
+          retention-days: 1
