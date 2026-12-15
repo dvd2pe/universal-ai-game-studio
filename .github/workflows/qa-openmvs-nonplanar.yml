@@ -1,0 +1,98 @@
+name: QA OpenMVS nonplanar retry
+on:
+  push:
+    branches: [qa/geometry-first-adaptive-085]
+    paths: ['.github/workflows/qa-openmvs-nonplanar.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: openmvs-retry-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  qualify:
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        tech: [openmvs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      LIBGL_ALWAYS_SOFTWARE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: qa/entity-qa
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Generate known calibration fixture
+        run: |
+          pip install numpy==1.26.4 pillow==11.3.0
+          python qa/entity-qa/geometry_tech_nonplanar.py fixture "$RUNNER_TEMP/fixture"
+          mkdir -p "$RUNNER_TEMP/outputs"
+      - name: OpenMVS portable release import and mesh
+        if: matrix.tech == 'openmvs'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          gh api repos/cdcseacave/openMVS/releases/tags/v2.4.0 > "$RUNNER_TEMP/openmvs-release.json"
+          python - <<'PY'
+          import json,os,urllib.request
+          p=os.environ["RUNNER_TEMP"]
+          a=json.load(open(p+"/openmvs-release.json"))["assets"]
+          print("AVAILABLE_RELEASE_ASSETS",[v["name"] for v in a])
+          c=[v for v in a if ("ubuntu" in v["name"].lower() or "linux" in v["name"].lower()) and ("x64" in v["name"].lower() or "x86_64" in v["name"].lower() or "amd64" in v["name"].lower())]
+          if not c: c=[v for v in a if "ubuntu" in v["name"].lower() or "linux" in v["name"].lower()]
+          assert c,"No Linux release asset"
+          c.sort(key=lambda v:("cuda" in v["name"].lower(),"24.04" not in v["name"],v["name"]))
+          v=c[0]; print("SELECTED_ASSET",v["name"])
+          open(p+"/asset-url","w").write(v["browser_download_url"])
+          open(p+"/asset-name","w").write(v["name"])
+          PY
+          mkdir -p "$RUNNER_TEMP/openmvs"
+          curl -fL --retry 2 --max-time 120 "$(cat "$RUNNER_TEMP/asset-url")" -o "$RUNNER_TEMP/mvs-package"
+          case "$(cat "$RUNNER_TEMP/asset-name")" in
+            *.zip) unzip -q "$RUNNER_TEMP/mvs-package" -d "$RUNNER_TEMP/openmvs";;
+            *.deb) dpkg-deb -x "$RUNNER_TEMP/mvs-package" "$RUNNER_TEMP/openmvs";;
+            *) tar -xf "$RUNNER_TEMP/mvs-package" -C "$RUNNER_TEMP/openmvs";;
+          esac
+          bin=$(dirname "$(find "$RUNNER_TEMP/openmvs" -type f -name InterfaceCOLMAP | head -1)")
+          test -x "$bin/InterfaceCOLMAP"
+          export LD_LIBRARY_PATH="$bin:$bin/../lib:$bin/../lib64:${LD_LIBRARY_PATH:-}"
+          cd "$RUNNER_TEMP/fixture"
+          "$bin/InterfaceCOLMAP" -i . -o scene.mvs --image-folder images
+          test -s scene.mvs
+          if ! timeout 90s "$bin/ReconstructMesh" -i scene.mvs --max-threads 2 -o scene_mesh.mvs; then
+            echo "RECONSTRUCT_DIRECT_FAILED_TRY_CPU_DENSIFY"
+            timeout 150s "$bin/DensifyPointCloud" -i scene.mvs --fusion-mode -2 --resolution-level 0 --max-threads 2 -o scene_dense.mvs
+            timeout 90s "$bin/ReconstructMesh" -i scene_dense.mvs --max-threads 2 -o scene_mesh.mvs
+          fi
+          find . -maxdepth 1 -name '*mesh*.ply' -size +100c -print -exec cp {} "$RUNNER_TEMP/outputs/" \;
+          python - <<'PY'
+          import glob,os,re
+          files=glob.glob(os.environ["RUNNER_TEMP"]+"/outputs/*.ply")
+          assert files,"No reconstructed mesh"
+          for f in files:
+              header=open(f,"rb").read(4096).split(b"end_header")[0]
+              m=re.search(rb"element face (\d+)",header)
+              assert m and int(m[1])>0
+              print("OPENMVS_MESH_PASS",f,int(m[1]))
+          PY
+      - name: Record actual workflow timing snapshot
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python qa/entity-qa/workflow_time_benchmark.py --output "$RUNNER_TEMP/outputs/workflow-time-benchmark.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: geometry-tech-${{ matrix.tech }}
+          path: ${{ runner.temp }}/outputs/
+          retention-days: 7
