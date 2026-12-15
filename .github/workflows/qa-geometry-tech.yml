@@ -1,0 +1,195 @@
+name: QA geometry technology qualification CPU
+on:
+  push:
+    branches: [qa/geometry-first-adaptive-085]
+    paths: ['.github/workflows/qa-geometry-tech.yml','qa/entity-qa/geometry_tech_probe.py']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: geometry-tech-cpu-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  qualify:
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        tech: [open3d, openmvs, mvs-texturing, gdgs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      LIBGL_ALWAYS_SOFTWARE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: qa/entity-qa
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Generate known calibration fixture
+        run: |
+          pip install numpy==1.26.4 pillow==11.3.0
+          python qa/entity-qa/geometry_tech_probe.py fixture "$RUNNER_TEMP/fixture"
+          mkdir -p "$RUNNER_TEMP/outputs"
+      - name: Open3D CPU surface reconstruction and roundtrip
+        if: matrix.tech == 'open3d'
+        run: |
+          pip install open3d-cpu==0.19.0
+          python qa/entity-qa/geometry_tech_probe.py open3d "$RUNNER_TEMP/fixture/sphere.npz" "$RUNNER_TEMP/outputs"
+      - name: OpenMVS portable release import and mesh
+        if: matrix.tech == 'openmvs'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          gh api repos/cdcseacave/openMVS/releases/tags/v2.4.0 > "$RUNNER_TEMP/openmvs-release.json"
+          python - <<'PY'
+          import json,os,urllib.request
+          p=os.environ["RUNNER_TEMP"]
+          a=json.load(open(p+"/openmvs-release.json"))["assets"]
+          print("AVAILABLE_RELEASE_ASSETS",[v["name"] for v in a])
+          c=[v for v in a if ("ubuntu" in v["name"].lower() or "linux" in v["name"].lower()) and ("x64" in v["name"].lower() or "x86_64" in v["name"].lower() or "amd64" in v["name"].lower())]
+          if not c: c=[v for v in a if "ubuntu" in v["name"].lower() or "linux" in v["name"].lower()]
+          assert c,"No Linux release asset"
+          c.sort(key=lambda v:("cuda" in v["name"].lower(),"24.04" not in v["name"],v["name"]))
+          v=c[0]; print("SELECTED_ASSET",v["name"])
+          open(p+"/asset-url","w").write(v["browser_download_url"])
+          open(p+"/asset-name","w").write(v["name"])
+          PY
+          mkdir -p "$RUNNER_TEMP/openmvs"
+          curl -fL --retry 2 --max-time 120 "$(cat "$RUNNER_TEMP/asset-url")" -o "$RUNNER_TEMP/mvs-package"
+          case "$(cat "$RUNNER_TEMP/asset-name")" in
+            *.zip) unzip -q "$RUNNER_TEMP/mvs-package" -d "$RUNNER_TEMP/openmvs";;
+            *.deb) dpkg-deb -x "$RUNNER_TEMP/mvs-package" "$RUNNER_TEMP/openmvs";;
+            *) tar -xf "$RUNNER_TEMP/mvs-package" -C "$RUNNER_TEMP/openmvs";;
+          esac
+          bin=$(dirname "$(find "$RUNNER_TEMP/openmvs" -type f -name InterfaceCOLMAP | head -1)")
+          test -x "$bin/InterfaceCOLMAP"
+          export LD_LIBRARY_PATH="$bin:$bin/../lib:$bin/../lib64:${LD_LIBRARY_PATH:-}"
+          cd "$RUNNER_TEMP/fixture"
+          "$bin/InterfaceCOLMAP" -i . -o scene.mvs --image-folder images
+          test -s scene.mvs
+          timeout 90s "$bin/ReconstructMesh" -i scene.mvs --max-threads 2 -o scene_mesh.mvs
+          find . -maxdepth 1 -name '*mesh*.ply' -size +100c -print -exec cp {} "$RUNNER_TEMP/outputs/" \;
+          python - <<'PY'
+          import glob,os,re
+          files=glob.glob(os.environ["RUNNER_TEMP"]+"/outputs/*.ply")
+          assert files,"No reconstructed mesh"
+          for f in files:
+              header=open(f,"rb").read(4096).split(b"end_header")[0]
+              m=re.search(rb"element face (\d+)",header)
+              assert m and int(m[1])>0
+              print("OPENMVS_MESH_PASS",f,int(m[1]))
+          PY
+      - name: MVS-Texturing build and actual texture atlas
+        if: matrix.tech == 'mvs-texturing'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libpng-dev libjpeg-dev libtiff-dev libtbb-dev libeigen3-dev
+          sha=$(gh api repos/nmoehrle/mvs-texturing/commits/master --jq .sha)
+          echo "MVS_TEXTURING_SHA=$sha"
+          mkdir -p "$RUNNER_TEMP/texrecon"
+          curl -fL --retry 2 --max-time 90 "https://codeload.github.com/nmoehrle/mvs-texturing/tar.gz/$sha" | tar -xz --strip-components=1 -C "$RUNNER_TEMP/texrecon"
+          cmake -S "$RUNNER_TEMP/texrecon" -B "$RUNNER_TEMP/texbuild" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/texbuild" -j2
+          exe=$(find "$RUNNER_TEMP/texbuild" -type f -name texrecon -executable | head -1)
+          test -x "$exe"
+          timeout 90s "$exe" "$RUNNER_TEMP/fixture/images" "$RUNNER_TEMP/fixture/plane.ply" "$RUNNER_TEMP/outputs/textured"
+          python - <<'PY'
+          from PIL import Image
+          import os,pathlib,numpy as np
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])/"outputs"
+          assert (p/"textured.obj").stat().st_size>100
+          assert (p/"textured.mtl").stat().st_size>0
+          imgs=list(p.glob("*.png"))+list(p.glob("*.jpg"))
+          assert imgs and any(np.std(np.asarray(Image.open(f)))>5 for f in imgs)
+          print("MVS_TEXTURE_ATLAS_PASS",len(imgs))
+          PY
+      - name: GDGS raster on software Godot with synthetic Gaussian data
+        if: matrix.tech == 'gdgs'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          p="$RUNNER_TEMP/gdgs"
+          mkdir -p "$p"
+          sha=$(gh api repos/ReconWorldLab/godot-gaussian-splatting/commits/main --jq .sha)
+          echo "GDGS_SHA=$sha"
+          curl -fL --retry 2 --max-time 100 "https://codeload.github.com/ReconWorldLab/godot-gaussian-splatting/tar.gz/$sha" | tar -xz --strip-components=1 -C "$p"
+          curl -fL --retry 2 --max-time 100 https://github.com/godotengine/godot-builds/releases/download/4.4.1-stable/Godot_v4.4.1-stable_linux.x86_64.zip -o "$RUNNER_TEMP/godot.zip"
+          unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP"
+          g="$RUNNER_TEMP/Godot_v4.4.1-stable_linux.x86_64"
+          chmod +x "$g"
+          cp "$RUNNER_TEMP/fixture/fixture.ply" "$p/fixture.ply"
+          # Use a separate minimal project, preserving the upstream plugin and its assets.
+          cat > "$p/project.godot" <<'EOF'
+          config_version=5
+          [application]
+          config/name="GDGS CPU raster probe"
+          [display]
+          window/size/viewport_width=480
+          window/size/viewport_height=245
+          [rendering]
+          renderer/rendering_method="gl_compatibility"
+          environment/defaults/default_clear_color=Color(0,0,0,1)
+          [editor_plugins]
+          enabled=PackedStringArray("res://addons/gdgs/plugin.cfg")
+          EOF
+          cat > "$p/probe.gd" <<'EOF'
+          extends SceneTree
+          func _initialize() -> void:
+              call_deferred("_start")
+          func _start() -> void:
+              var resource = load("res://fixture.ply")
+              if resource == null:
+                  push_error("GAUSSIAN_IMPORT_FAILED")
+                  quit(2)
+                  return
+              var splat = GaussianSplatNode.new()
+              splat.gaussian = resource
+              root.add_child(splat)
+              var camera := Camera3D.new()
+              root.add_child(camera)
+              camera.position = Vector3(0,0,5)
+              camera.look_at(Vector3.ZERO)
+              camera.current = true
+              for i in range(90):
+                  await process_frame
+              await RenderingServer.frame_post_draw
+              var im := root.get_texture().get_image()
+              if im == null or im.is_empty():
+                  quit(3)
+                  return
+              var n := 0
+              for y in range(im.get_height()):
+                  for x in range(im.get_width()):
+                      var c := im.get_pixel(x,y)
+                      if c.r+c.g+c.b>0.12:
+                          n+=1
+              im.save_png("res://raster.png")
+              print("GDGS_VISIBLE_PIXELS=",n)
+              quit(0 if n>100 else 4)
+          EOF
+          timeout 120s "$g" --headless --path "$p" --editor --import
+          timeout 90s xvfb-run -a "$g" --path "$p" --rendering-method gl_compatibility --audio-driver Dummy --script res://probe.gd
+          test -s "$p/raster.png"
+          cp "$p/raster.png" "$RUNNER_TEMP/outputs/"
+      - name: Record actual workflow timing snapshot
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python qa/entity-qa/workflow_time_benchmark.py --output "$RUNNER_TEMP/outputs/workflow-time-benchmark.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: geometry-tech-${{ matrix.tech }}
+          path: ${{ runner.temp }}/outputs/
+          retention-days: 7
