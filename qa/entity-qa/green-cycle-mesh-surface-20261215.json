@@ -1,0 +1,106 @@
+{
+  "scope": "CPU triangle surface from training camera projections of checkpoint; geometry calibrated on all views; RGB sources training only; 7 dev and 36 reused check views; not native Godot or independent scene",
+  "method": "scipy Delaunay + Numba perspective-correct depth rasterization + fixed multiview projective color",
+  "baseline_check": {
+    "full": 0.6933524653278851,
+    "static": 0.9192191614240038
+  },
+  "candidates": [
+    {
+      "edge_px": 6,
+      "depth_jump": 0.04,
+      "faces": 63822,
+      "dev_static": 0.9113789492691096,
+      "seconds": 1.207325621
+    },
+    {
+      "edge_px": 12,
+      "depth_jump": 0.06,
+      "faces": 89079,
+      "dev_static": 0.911708932333935,
+      "seconds": 0.678922131
+    },
+    {
+      "edge_px": 20,
+      "depth_jump": 0.08,
+      "faces": 113811,
+      "dev_static": 0.9127113521169966,
+      "seconds": 0.730962553
+    },
+    {
+      "edge_px": 32,
+      "depth_jump": 0.12,
+      "faces": 153083,
+      "dev_static": 0.9132446528867615,
+      "seconds": 0.905337275
+    }
+  ],
+  "selected_on_dev": {
+    "edge_px": 32,
+    "depth_jump": 0.12
+  },
+  "check": {
+    "full": 0.6967683608160838,
+    "static": 0.9243131757228085
+  },
+  "accepted_diagnostic": true,
+  "total_seconds": 13.575501052,
+  "triangle_build_and_benchmark_seconds": 8.544326888,
+  "previous_native_smoke": {
+    "run_id": 49491031629,
+    "points": 32,
+    "non_background_pixels": 788,
+    "job_log_span_s": 19.5978921
+  },
+  "car_geometry": {
+    "scope": "static early-car approximation, not complete dynamic car",
+    "check_polygon_ssim": 0.5455635124828282,
+    "seconds": 8.090101595,
+    "configs": 54
+  },
+  "metric_scale": {
+    "identifiable_from_video_alone": false,
+    "external_anchor_required": true
+  },
+  "next_candidates": [
+    {
+      "name": "OpenMVS CPU SGM + mesh refine + texture atlas",
+      "url": "https://github.com/cdcseacave/openMVS",
+      "license": "AGPL-3.0; review deployment implications",
+      "status": "UNTESTED"
+    },
+    {
+      "name": "Open3D Poisson/BPA/TSDF",
+      "url": "https://github.com/isl-org/Open3D",
+      "status": "UNTESTED"
+    },
+    {
+      "name": "GDGS raster",
+      "url": "https://github.com/ReconWorldLab/godot-gaussian-splatting",
+      "status": "UNTESTED"
+    },
+    {
+      "name": "MVS-Texturing",
+      "url": "https://github.com/nmoehrle/mvs-texturing",
+      "status": "UNTESTED"
+    },
+    {
+      "name": "Metric Video Depth Anything Small",
+      "url": "https://github.com/DepthAnything/Video-Depth-Anything",
+      "status": "UNTESTED; verify exact checkpoint license and metric accuracy"
+    },
+    {
+      "name": "SHARP",
+      "url": "https://github.com/apple-aiml-research/ml-sharp",
+      "status": "Research only; model license noncommercial"
+    },
+    {
+      "name": "2DGS/SuGaR",
+      "url": "https://github.com/hbb1/2d-gaussian-splatting",
+      "status": "Deferred CUDA, no new spend"
+    }
+  ],
+  "native_game_qualified": false,
+  "eta_085": null,
+  "eta_090": null
+}
