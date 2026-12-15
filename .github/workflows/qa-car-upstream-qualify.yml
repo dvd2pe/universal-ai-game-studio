@@ -1,0 +1,83 @@
+name: QA car upstream acquisition and Modal GPU qualification
+on:
+  push:
+    branches: [qa/geometry-first-adaptive-085]
+    paths: ['.github/workflows/qa-car-upstream-qualify.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tech: dragonff
+            repository: Parik27/DragonFF
+          - tech: omnire
+            repository: ziyc/drivestudio
+          - tech: freesplatter
+            repository: TencentARC/FreeSplatter
+    steps:
+      - name: Fetch upstream source and record license
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/tool"
+          cd "$RUNNER_TEMP/tool"
+          repo="${{ matrix.repository }}"
+          sha=$(gh api "repos/$repo/commits/HEAD" --jq .sha)
+          curl -fL --retry 2 --max-time 100 "https://codeload.github.com/$repo/tar.gz/$sha" -o source.tgz
+          echo "$sha" > source-sha.txt
+          gh api "repos/$repo" --jq '{full_name,license,default_branch}' > metadata.json
+          sha256sum source.tgz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: car-source-${{ matrix.tech }}
+          path: ${{ runner.temp }}/tool/
+          retention-days: 1
+  modal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: qa/entity-qa
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Credit guard before any compute
+        run: |
+          set -e
+          test -n "$MODAL_TOKEN_ID" && test -n "$MODAL_TOKEN_SECRET"
+          pip install modal==1.7.0
+          modal billing summary --for "this month" --json > "$RUNNER_TEMP/billing.json"
+          python - <<'PY'
+          import json,decimal,os
+          d=json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"billing.json")))
+          a=decimal.Decimal(str(d["metered_cost"]));b=decimal.Decimal(str(d["billed_cost"]))
+          assert 0<=a<decimal.Decimal("20") and b==0
+          print("CAR_CREDIT_GUARD_PASS",str(a),str(b))
+          PY
+      - name: Bounded CUDA gsplat object-coordinate render and gradient test
+        run: |
+          modal run qa/entity-qa/car_modal_gsplat_probe.py | tee "$RUNNER_TEMP/probe.log"
+          grep 'CAR_GSPLAT_PASS' "$RUNNER_TEMP/probe.log"
+        shell: bash -eo pipefail {0}
+      - name: Post-run billing verification
+        if: always()
+        run: |
+          modal billing summary --for "this month" --json > "$RUNNER_TEMP/billing-after.json"
+          python - <<'PY'
+          import json,decimal,os
+          d=json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"billing-after.json")))
+          assert decimal.Decimal(str(d["billed_cost"]))==0
+          print("CAR_POST_BILLED_ZERO",d["metered_cost"])
+          PY
