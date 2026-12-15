@@ -1,0 +1,94 @@
+{
+  "scope": "Synthetic functional qualification, no GTA SSIM improvement measured in this round; CPU GitHub public runners; no bridge or Modal GPU",
+  "previous_chain": {
+    "run": 49493721326,
+    "job": 152366402811,
+    "log_span_s": 22.9673439,
+    "triangles_before": 4398,
+    "triangles_after": 2198,
+    "vertices": 1132,
+    "visible_pixels": 24570,
+    "status": "PASS"
+  },
+  "technologies": [
+    {
+      "name": "Mitsuba 3",
+      "run": 49494012452,
+      "job": 152367360857,
+      "log_span_s": 17.3059084,
+      "net_s": 4.079605766,
+      "variant": "llvm_ad_rgb",
+      "iterations": 10,
+      "mse_initial": 0.06679688394069672,
+      "mse_final": 0.0031525390222668648,
+      "mse_best": 0.0027504824101924896,
+      "fixture_pass": true,
+      "gta_pass": false
+    },
+    {
+      "name": "xatlas",
+      "run": 49494012452,
+      "job": 152367360862,
+      "log_span_s": 17.3442953,
+      "net_s": 0.061233563,
+      "triangles": 1280,
+      "uv_vertices": 791,
+      "uv_area": 0.5833531618118286,
+      "fixture_pass": true,
+      "gta_pass": false
+    },
+    {
+      "name": "Fast Simplification",
+      "run": 49494012452,
+      "job": 152367361009,
+      "log_span_s": 16.770834,
+      "net_s": 0.00418336,
+      "triangles_before": 1280,
+      "triangles_after": 640,
+      "median_radial_error": 0.0026917370107424343,
+      "fixture_pass": true,
+      "gta_pass": false
+    },
+    {
+      "name": "Embree",
+      "run": 49494012452,
+      "job": 152367361100,
+      "log_span_s": 9.5377786,
+      "net_s": 0.012481388,
+      "rays": 4096,
+      "hits": 3612,
+      "agreement": 0.998046875,
+      "median_surface_error": 0.003019031821257512,
+      "fixture_pass": true,
+      "gta_pass": false
+    },
+    {
+      "name": "PyMeshLab",
+      "run": 49494134363,
+      "job": 152367770471,
+      "log_span_s": 43.7338949,
+      "net_s": 0.064493958,
+      "vertices_before": 643,
+      "vertices_after": 642,
+      "faces_before": 1282,
+      "faces_after": 1280,
+      "fixture_pass": true,
+      "gta_pass": false,
+      "failed_attempt": {
+        "run": 49494012452,
+        "job": 152367360525,
+        "log_span_s": 10.2240526,
+        "cause": "missing libOpenGL.so.0; PLY plugin could not load"
+      },
+      "fix": "install libopengl0 libgl1 libegl1"
+    }
+  ],
+  "photomesh": {
+    "run": 49494218518,
+    "status": "IN_PROGRESS_AT_RECEIPT"
+  },
+  "latest_gta_ambient_ssim": 0.9289152832048639,
+  "native_gta_ssim": null,
+  "eta_native_085": null,
+  "eta_native_090": null
+}
