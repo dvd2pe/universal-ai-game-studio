@@ -1,0 +1,42 @@
+name: QA portable CPU geometry tool transfer
+on:
+  push:
+    branches: [qa/geometry-first-adaptive-085]
+    paths: ['.github/workflows/qa-portable-geometry-tools.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  transfer:
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        include:
+          - tech: xatlas
+            packages: xatlas==0.0.11
+          - tech: fast-simplification
+            packages: fast-simplification==0.1.12
+          - tech: embree
+            packages: embreex==2.17.7.post7
+          - tech: mitsuba
+            packages: mitsuba==3.7.1 drjit==1.2.0
+          - tech: pymeshlab
+            packages: pymeshlab==2025.7.post1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Fetch binary wheels for isolated offline CPU environment
+        run: |
+          mkdir -p "$RUNNER_TEMP/wheels"
+          python -m pip download --only-binary=:all: --no-deps --dest "$RUNNER_TEMP/wheels" ${{ matrix.packages }}
+          cd "$RUNNER_TEMP/wheels"
+          sha256sum *.whl > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable-${{ matrix.tech }}
+          path: ${{ runner.temp }}/wheels/
+          retention-days: 1
