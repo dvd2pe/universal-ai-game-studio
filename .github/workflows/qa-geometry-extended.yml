@@ -1,0 +1,62 @@
+name: QA extended geometry CPU technologies
+on:
+  push:
+    branches: [qa/geometry-first-adaptive-085]
+    paths: ['.github/workflows/qa-geometry-extended.yml','qa/entity-qa/geometry_tech_extended.py']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  qualify:
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        include:
+          - tech: xatlas
+            package: xatlas==0.0.11
+          - tech: fast-simplification
+            package: fast-simplification==0.1.12
+          - tech: embree
+            package: embreex==2.17.7.post7
+          - tech: pymeshlab
+            package: pymeshlab==2025.7.post1
+          - tech: mitsuba
+            package: mitsuba==3.7.1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      CUDA_VISIBLE_DEVICES: ''
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: qa/entity-qa
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install CPU dependencies
+        run: |
+          mkdir -p "$RUNNER_TEMP/outputs"
+          pip install numpy==1.26.4 trimesh==4.6.13 "${{ matrix.package }}"
+          pip freeze > "$RUNNER_TEMP/outputs/dependencies.txt"
+      - name: Functional benchmark
+        run: timeout 120s python qa/entity-qa/geometry_tech_extended.py "${{ matrix.tech }}" "$RUNNER_TEMP/outputs"
+      - name: Record actual workflow timing snapshot
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/outputs"
+          python qa/entity-qa/workflow_time_benchmark.py --output "$RUNNER_TEMP/outputs/workflow-time-benchmark.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: extended-${{ matrix.tech }}
+          path: ${{ runner.temp }}/outputs/
+          retention-days: 7
