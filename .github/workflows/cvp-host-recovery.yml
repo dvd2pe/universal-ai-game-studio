@@ -1,0 +1,54 @@
+name: CVP fresh hosted runner recovery
+on:
+  push:
+    branches: [qa/stack-all-green]
+    paths: ['.github/workflows/cvp-host-recovery.yml']
+permissions:
+  contents: read
+jobs:
+  checkpoint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      hash: ${{ steps.build.outputs.hash }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: build
+        run: |
+          python3 qa/stack/cvp_host_recovery.py checkpoint "$RUNNER_TEMP/cvp"
+          echo "hash=$(sha256sum "$RUNNER_TEMP/cvp/state.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cvp-host-checkpoint
+          path: ${{ runner.temp }}/cvp/
+          retention-days: 1
+      - id: killed
+        continue-on-error: true
+        run: |
+          python3 -c 'import os,signal;os.kill(os.getpid(),signal.SIGKILL)'
+      - name: Confirm controlled process loss
+        if: always()
+        run: test "${{ steps.killed.outcome }}" = failure
+  recover:
+    needs: checkpoint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: cvp-host-checkpoint
+          path: ${{ runner.temp }}/cvp/
+      - name: Restore and repair on new runner
+        env:
+          EXPECTED: ${{ needs.checkpoint.outputs.hash }}
+        run: python3 qa/stack/cvp_host_recovery.py restore "$RUNNER_TEMP/cvp"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cvp-host-recovery-receipt
+          path: ${{ runner.temp }}/cvp/receipt.json
+          retention-days: 1
