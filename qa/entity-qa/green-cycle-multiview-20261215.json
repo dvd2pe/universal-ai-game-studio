@@ -1,0 +1,119 @@
+{
+  "scope": "Recovered gameplay video, CPU relative camera geometry, no bridge, no global scale or native SSIM qualification",
+  "source": {
+    "sha256": "fd699bb060821997b2ed4b7a5e0e21465e6e8454075e4deefd772011c2b1556f",
+    "first_frame": 1737,
+    "stride": 10,
+    "views": 58
+  },
+  "cycles": [
+    {
+      "method": "SIFT essential geometry focal sweep",
+      "focal_candidates": [
+        220,
+        340,
+        480,
+        600
+      ],
+      "seconds": 22.934035796,
+      "selected_focal": 480,
+      "edges_pass": 22,
+      "edges_total": 57,
+      "components": 36,
+      "odd_pair_median_px": 0.168448785
+    },
+    {
+      "method": "Adaptive multiview graph with held-out correspondence validation",
+      "seconds": 19.163545879,
+      "iterations": [
+        {
+          "stride": 1,
+          "attempted": 57,
+          "accepted": 18,
+          "components": 40,
+          "largest_component": 8,
+          "seconds": 5.942054268
+        },
+        {
+          "stride": 2,
+          "attempted": 46,
+          "accepted": 15,
+          "components": 25,
+          "largest_component": 14,
+          "seconds": 4.162520339
+        },
+        {
+          "stride": 3,
+          "attempted": 32,
+          "accepted": 12,
+          "components": 13,
+          "largest_component": 22,
+          "seconds": 2.381843447
+        },
+        {
+          "stride": 5,
+          "attempted": 19,
+          "accepted": 7,
+          "components": 6,
+          "largest_component": 50,
+          "seconds": 1.224430213
+        },
+        {
+          "stride": 8,
+          "attempted": 8,
+          "accepted": 3,
+          "components": 3,
+          "largest_component": 56,
+          "seconds": 0.524524758
+        }
+      ]
+    },
+    {
+      "method": "Targeted disconnected-view recovery",
+      "seconds": 4.283494895,
+      "iterations": [
+        {
+          "stride": 4,
+          "attempted": 2,
+          "accepted": 0,
+          "seconds": 0.134516977
+        },
+        {
+          "stride": 6,
+          "attempted": 2,
+          "accepted": 0,
+          "seconds": 0.130211859
+        },
+        {
+          "stride": 7,
+          "attempted": 2,
+          "accepted": 2,
+          "seconds": 0.14126419
+        }
+      ],
+      "views_connected": 58,
+      "edges": 57,
+      "components": 1,
+      "median_heldout_reprojection_px": 0.11893737292207998
+    },
+    {
+      "method": "Shared-track relative translation scale validation",
+      "seconds": 6.194672585,
+      "candidate_constraints": 76,
+      "accepted_constraints": 25,
+      "largest_scale_component": 6,
+      "total_edges": 57,
+      "validation_median_log_error": 0.13215352400966351
+    }
+  ],
+  "total_net_seconds": 52.575749155,
+  "previous_ci_verified": [
+    49429824882,
+    49429822333
+  ],
+  "global_scale_qualified": false,
+  "native_renderer_qualified": false,
+  "native_ssim": null,
+  "eta_085": null,
+  "eta_090": null
+}
