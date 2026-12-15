@@ -1,0 +1,71 @@
+name: Ciclo verde - durable multi-stage stack worker
+on:
+  push:
+    branches: [qa/stack-all-green]
+    paths: ['.github/workflows/stack-durable-worker.yml']
+  workflow_dispatch:
+    inputs:
+      parent_run:
+        type: string
+        required: true
+      checkpoint:
+        type: string
+        required: true
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: stack-durable-multistage
+  cancel-in-progress: false
+jobs:
+  worker:
+    if: github.ref == 'refs/heads/qa/stack-all-green'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '1'
+      PARENT: ${{ inputs.parent_run || '0' }}
+      EXPECTED: ${{ inputs.checkpoint || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy==1.26.4 scipy==1.15.3 open3d==0.19.0
+      - name: Restore and verify previous complete worker checkpoint
+        if: env.PARENT != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$PARENT" =~ ^[0-9]+$ ]]
+          [[ "$EXPECTED" =~ ^[a-f0-9]{64}$ ]]
+          gh run download "$PARENT" -R "$GITHUB_REPOSITORY" -n durable-stack-checkpoint -D "$RUNNER_TEMP/worker"
+          echo "$EXPECTED  $RUNNER_TEMP/worker/state.json" | sha256sum -c
+          echo "DURABLE_STATE_HASH_VERIFIED"
+      - name: Execute next ready dependency layer
+        run: python qa/stack/durable_stack_worker.py "$RUNNER_TEMP/worker" "$GITHUB_RUN_ID" "$PARENT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: durable-stack-checkpoint
+          path: ${{ runner.temp }}/worker/
+          retention-days: 7
+      - name: Dispatch successor only if a runnable gate remains
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          state="$RUNNER_TEMP/worker/state.json"
+          decision=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["decision"])' "$state")
+          echo "WORKER_DECISION=$decision"
+          if [ "$decision" = CONTINUE ]; then
+            gh workflow run stack-durable-worker.yml -R "$GITHUB_REPOSITORY" --ref qa/stack-all-green -f parent_run="$GITHUB_RUN_ID" -f checkpoint="$(sha256sum "$state" | cut -d' ' -f1)"
+            echo AUTONOMOUS_SUCCESSOR_DISPATCHED
+          elif [ "$decision" = FIXTURE_COMPLETE_PRODUCTION_BLOCKED ]; then
+            echo "All public fixture stages pass; private actual-game gates are not certified."
+          else
+            exit 2
+          fi
