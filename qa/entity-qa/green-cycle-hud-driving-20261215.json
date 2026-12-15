@@ -1,0 +1,51 @@
+{
+  "date": "2026-12-15",
+  "scope": "Godot native 23s camera-replay diagnostic, not controllable gameplay; 15 training RGB, 7 dev, 36 reused check views, poses fitted all 58; broad overlapping ROI; procedural HUD with scripted timing from training views",
+  "render_count": 172,
+  "config_count": 4,
+  "render_s": 15.528,
+  "eval_s": 7.128860189,
+  "baseline": {
+    "full": 0.5502055452212915,
+    "static": 0.8325307811513405,
+    "car": 0.14466349266658354,
+    "hud": 0.13928627396411009
+  },
+  "candidates": [
+    {
+      "mode": "text",
+      "full": 0.5498834192637564,
+      "hud": 0.1383647118348853,
+      "regressions_full": 35
+    },
+    {
+      "mode": "text+radar",
+      "full": 0.5502154259037779,
+      "hud": 0.13931760248234484,
+      "regressions_full": 6
+    },
+    {
+      "mode": "text+radar+tutorial",
+      "full": 0.5480830817884716,
+      "hud": 0.13941861866803015,
+      "regressions_full": 26
+    }
+  ],
+  "accepted": false,
+  "driving": {
+    "run": 49524125697,
+    "elapsed_s": 392.619,
+    "driving_probes": 6,
+    "hold_wall_s": 60,
+    "observed": "Tommy on foot in changing locations, car entry tutorial followed by on-foot frames; not verified sustained driving",
+    "responses": {
+      "dff": 27,
+      "txd": 5,
+      "ifp": 1,
+      "mp3": 45,
+      "wasm": 1
+    },
+    "timeout_errors": 1
+  },
+  "next": "Do not toggle exit/entry twice; use one normal entry command, visually verify actual seated pose, then acceleration."
+}
