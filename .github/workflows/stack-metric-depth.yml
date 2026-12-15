@@ -15,9 +15,9 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/metric"
           cd "$RUNNER_TEMP/metric"
-          commit=$(curl -fsSL --retry 2 https://api.github.com/repos/DepthAnything/Depth-Anything-V2/commits/main | python -c 'import json,sys; print(json.load(sys.stdin)["sha"])')
-          revision=$(curl -fsSL --retry 2 https://huggingface.co/api/models/depth-anything/Depth-Anything-V2-Metric-VKITTI-Small | python -c 'import json,sys; print(json.load(sys.stdin)["sha"])')
-          [[ "$commit" =~ ^[0-9a-f]{40}$ && "$revision" =~ ^[0-9a-f]{40}$ ]]
+          commit=a561b849ebae10a6f5ef49e26c83cbbcd36c71bf
+          revision=main
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
           curl -fL --retry 2 --max-time 180 -o source.tar.gz "https://codeload.github.com/DepthAnything/Depth-Anything-V2/tar.gz/$commit"
           curl -fL --retry 2 --max-time 180 -o metric.pth "https://huggingface.co/depth-anything/Depth-Anything-V2-Metric-VKITTI-Small/resolve/$revision/depth_anything_v2_metric_vkitti_vits.pth"
           printf '%s\n%s\n' "$commit" "$revision" > revisions.txt
