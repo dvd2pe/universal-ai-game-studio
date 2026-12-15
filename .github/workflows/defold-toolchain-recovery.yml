@@ -20,12 +20,12 @@ jobs:
           echo "f47e0d21fee84c3c1f56adfe5feb1c328f83df9e4fe26f2616a5392b9b710b45  $out/bob.jar" | sha256sum -c
           test -x "$JAVA_HOME_25_X64/bin/java"
           "$JAVA_HOME_25_X64/bin/java" -jar "$out/bob.jar" --version
-          "$JAVA_HOME_25_X64/bin/jlink" --add-modules ALL-MODULE-PATH --strip-debug --no-header-files --no-man-pages --compress zip-6 --output "$RUNNER_TEMP/java25"
+          "$JAVA_HOME_25_X64/bin/jlink" --module-path "$JAVA_HOME_25_X64/jmods" --add-modules ALL-MODULE-PATH --strip-debug --no-header-files --no-man-pages --compress zip-6 --output "$RUNNER_TEMP/java25"
           "$RUNNER_TEMP/java25/bin/java" -jar "$out/bob.jar" --version
           tar -C "$RUNNER_TEMP" -czf "$out/java25.tar.gz" java25
           # Publicly distributed licensed fonts only. Keep the package copyright notices.
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends fonts-dejavu-core fonts-liberation fonts-liberation2
+          sudo apt-get install -y --no-install-recommends fonts-dejavu-core fonts-liberation
           mkdir -p "$out/fonts"
           for p in /usr/share/fonts/truetype/dejavu /usr/share/fonts/truetype/liberation /usr/share/fonts/truetype/liberation2; do
             if test -d "$p"; then cp -r "$p" "$out/fonts/"; fi
@@ -33,13 +33,33 @@ jobs:
           for p in fonts-dejavu-core fonts-liberation fonts-liberation2; do
             if test -f "/usr/share/doc/$p/copyright"; then cp "/usr/share/doc/$p/copyright" "$out/fonts/$p-LICENSE.txt"; fi
           done
+          split -b 100M "$out/bob.jar" "$out/bob.part."
+          rm "$out/bob.jar"
           cd "$out"
           find . -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.tmp
           grep -v 'SHA256SUMS.tmp$' SHA256SUMS.tmp > SHA256SUMS
           rm SHA256SUMS.tmp
       - uses: actions/upload-artifact@v4
         with:
-          name: public-defold-toolchain
-          path: ${{ runner.temp }}/toolchain/
+          name: public-defold-bob-a
+          path: ${{ runner.temp }}/toolchain/bob.part.aa
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: public-defold-bob-b
+          path: ${{ runner.temp }}/toolchain/bob.part.ab
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: public-defold-bob-c
+          path: ${{ runner.temp }}/toolchain/bob.part.ac
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: public-defold-java-fonts
+          path: |
+            ${{ runner.temp }}/toolchain/java25.tar.gz
+            ${{ runner.temp }}/toolchain/fonts/
+            ${{ runner.temp }}/toolchain/SHA256SUMS
           retention-days: 1
           if-no-files-found: error
