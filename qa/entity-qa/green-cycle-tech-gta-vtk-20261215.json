@@ -1,0 +1,74 @@
+{
+  "scope": "Recovered GTA data; actual CPU projective renderer and VTK 9.6.2 mesh filter, 15 training RGB views, 7 dev, 36 reused check views. Geometry calibrated on all 58 views. No independent scene or native Godot score; no claim that external five tools were run on GTA.",
+  "projective": {
+    "configurations": 36,
+    "baseline_params": [
+      0.4,
+      4,
+      30,
+      1.5
+    ],
+    "winner_params": [
+      0.8,
+      4,
+      200,
+      1.5
+    ],
+    "baseline_check": [
+      0.6967556186125469,
+      0.9242912559355556
+    ],
+    "winner_check": [
+      0.6987706460015422,
+      0.9276718223398073
+    ],
+    "delta": [
+      0.002015027388995283,
+      0.0033805664042516614
+    ],
+    "improved_static_frames": 34,
+    "regressions_gt_005": 0,
+    "elapsed_s": 15.862248897999962,
+    "search_net_s": 6.078611633000719,
+    "accepted": true
+  },
+  "vtk": {
+    "version": "9.6.2",
+    "tested": 5,
+    "method": "vtkQuadricDecimation",
+    "reduction_target": 0.5,
+    "baseline_vertices": 38140,
+    "winner_vertices": 18233,
+    "baseline_triangles": 153083,
+    "winner_triangles": 76540,
+    "filter_s": 0.5525921890000518,
+    "baseline_check": [
+      0.6987706460015422,
+      0.9276718223398073
+    ],
+    "winner_check": [
+      0.6995717962839192,
+      0.9289152832048639
+    ],
+    "delta": [
+      0.0008011502823770389,
+      0.001243460865056667
+    ],
+    "elapsed_s": 14.570962310999903,
+    "accepted": true
+  },
+  "total_measured_stage_s": 30.433211208999865,
+  "third_party_gta_tested": [
+    "VTK"
+  ],
+  "five_previous_external_tools_gta_runtime_verified": false,
+  "previous_synthetic_qualification_run_ids": [
+    49492136663,
+    49492440334,
+    49492602232
+  ],
+  "environment_limit": "No installed Open3D/OpenMVS/TexRecon/Godot/metric depth model in current container; external DNS resolution failed. Source dataset remains local; public repository receives code and numeric measurements only.",
+  "eta_095_static": null,
+  "eta_085_native": null,
+  "eta_090_native": null
+}
