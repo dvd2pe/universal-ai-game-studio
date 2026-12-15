@@ -1,0 +1,56 @@
+name: QA portable reconstruction runtimes
+on:
+  push:
+    branches: [qa/geometry-first-adaptive-085]
+    paths: ['.github/workflows/qa-portable-reconstruction.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  transfer:
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        tech: [openmvs, godot, photomesh, texrecon]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Fetch tool-only runtime
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/tool"
+          cd "$RUNNER_TEMP/tool"
+          case "${{ matrix.tech }}" in
+            openmvs)
+              curl -fL --retry 2 --max-time 100 https://github.com/cdcseacave/openMVS/releases/download/v2.4.0/OpenMVS_Ubuntu_x64.zip -o openmvs.zip
+              ;;
+            godot)
+              curl -fL --retry 2 --max-time 100 https://github.com/godotengine/godot-builds/releases/download/4.4.1-stable/Godot_v4.4.1-stable_linux.x86_64.zip -o godot.zip
+              sha=$(gh api repos/ReconWorldLab/godot-gaussian-splatting/commits/main --jq .sha)
+              curl -fL --retry 2 --max-time 60 "https://codeload.github.com/ReconWorldLab/godot-gaussian-splatting/tar.gz/$sha" -o gdgs.tgz
+              echo "$sha" > gdgs-sha.txt
+              ;;
+            photomesh)
+              curl -fL --retry 2 --max-time 60 https://codeload.github.com/misa-rtx/PhotoMesh/tar.gz/00c2d70b90177b2b7b68a5856a7f334aa86921f6 -o photomesh.tgz
+              ;;
+            texrecon)
+              sudo apt-get update -qq
+              sudo apt-get install -y --no-install-recommends libpng-dev libjpeg-dev libtiff-dev libtbb-dev libeigen3-dev
+              mkdir -p "$RUNNER_TEMP/texrecon"
+              curl -fL --retry 2 --max-time 60 https://codeload.github.com/nmoehrle/mvs-texturing/tar.gz/f3374298ac959cb5afe47a14e4d35d2ac7fbdbb1 | tar -xz --strip-components=1 -C "$RUNNER_TEMP/texrecon"
+              cmake -S "$RUNNER_TEMP/texrecon" -B "$RUNNER_TEMP/build" -DCMAKE_BUILD_TYPE=Release
+              cmake --build "$RUNNER_TEMP/build" -j2
+              exe=$(find "$RUNNER_TEMP/build" -type f -name texrecon -executable | head -1)
+              cp "$exe" .
+              ldd ./texrecon > dependencies.txt
+              ;;
+          esac
+          sha256sum * > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-${{ matrix.tech }}
+          path: ${{ runner.temp }}/tool/
+          retention-days: 1
