@@ -1,0 +1,39 @@
+{
+  "date": "2026-12-15",
+  "scope": "Public embed normal launch; metadata only",
+  "run_id": 49514287033,
+  "job_id": 152436765212,
+  "http": 200,
+  "actions": [
+    {
+      "phase": "play",
+      "label": "Play"
+    }
+  ],
+  "canvas": {
+    "width": 1366,
+    "height": 850,
+    "visible": true,
+    "changing": false
+  },
+  "responses": [
+    {
+      "extension": "wasm",
+      "status": 200
+    },
+    {
+      "extension": "ifp",
+      "status": 200
+    }
+  ],
+  "javascript_errors": [],
+  "gameplay_verified": false,
+  "renderware_format_candidate": "IFP extension observed, body not inspected",
+  "asset_copy": false,
+  "offline_mirror": false,
+  "failed_other_path": {
+    "run_id": 49514220808,
+    "reason": "Visible privacy overlay intercepts ordinary click; no bypass performed"
+  },
+  "next_run": 49516295307
+}
