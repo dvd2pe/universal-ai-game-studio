@@ -1,0 +1,118 @@
+{
+  "scope": "Technology qualification on synthetic known geometry; GTA export validated locally, not end-to-end rendering or new SSIM. No bridge; standard public GitHub CPU runners; no Modal compute.",
+  "tests": [
+    {
+      "tech": "Open3D",
+      "run": 49492136663,
+      "job": 152361142472,
+      "job_log_span_s": 42.354013,
+      "fixture_pass": true,
+      "bpa": {
+        "triangles": 8188,
+        "vertices": 4096,
+        "seconds": 0.040489667,
+        "median_radial_error": 0
+      },
+      "poisson": {
+        "triangles": 16465,
+        "vertices": 8360,
+        "seconds": 0.273078813,
+        "median_radial_error": 0.0003084932348326186
+      },
+      "gta_test": false
+    },
+    {
+      "tech": "GDGS Raster",
+      "run": 49492136663,
+      "job": 152361142033,
+      "job_log_span_s": 32.631995,
+      "fixture_pass": true,
+      "source_commit": "c22024b33a24e06d8629c654825fabd0485b2dba",
+      "visible_pixels": 5034,
+      "backend": "Raster",
+      "gta_test": false
+    },
+    {
+      "tech": "MVS-Texturing",
+      "run": 49492136663,
+      "job": 152361142659,
+      "job_log_span_s": 108.66416,
+      "fixture_pass": true,
+      "source_commit": "f3374298ac959cb5afe47a14e4d35d2ac7fbdbb1",
+      "atlases": 2,
+      "gta_test": false
+    },
+    {
+      "tech": "OpenMVS",
+      "run": 49492440334,
+      "job": 152362146020,
+      "job_log_span_s": 14.5359168,
+      "fixture_pass": true,
+      "version": "2.4.0",
+      "triangles": 4398,
+      "vertices": 2257,
+      "reconstruction_s": 0.254,
+      "prior_failure": {
+        "run": 49492136663,
+        "job": 152361142444,
+        "exit_code": 139,
+        "elapsed_job_s": 19,
+        "reason": "Direct reconstruction crashed on perfectly planar fixture; curved fixture passed. Causality not proven beyond changed test."
+      },
+      "gta_test": false
+    },
+    {
+      "tech": "Metric Video Depth Anything Small",
+      "run": 49492602232,
+      "job": 152362685840,
+      "job_log_span_s": 49.909805,
+      "fixture_pass": true,
+      "source_commit": "4f5ae23172ba60fd7bc11ef671cca678842c7072",
+      "inference_s": 5.612225965,
+      "frames": 7,
+      "seconds_per_frame": 0.8017465664,
+      "positive_fraction": 1,
+      "median_predicted_depth": 2.780139923095703,
+      "fixture_nominal_depth": 4,
+      "metric_accuracy_qualified": false,
+      "gta_test": false
+    }
+  ],
+  "real_export": {
+    "train_views": 15,
+    "vertices": 38140,
+    "triangles": 153083,
+    "observations": 334674,
+    "points_seen_twice": 36535,
+    "elapsed_s": 4.352491615,
+    "validation_s": 0.63534205,
+    "reciprocal_tracks_verified": 334674,
+    "gaussian_records_verified": 38140,
+    "roundtrip_mesh_glb": true,
+    "gaussian_init_not_trained": true,
+    "source_sha256": "fd699bb060821997b2ed4b7a5e0e21465e6e8454075e4deefd772011c2b1556f",
+    "checkpoint_sha256": "b11b43b792bfba12deadb6131fd4178fb8e3325b44f9c8c4d182918b04707806",
+    "media_not_published_to_public_repo": true
+  },
+  "remaining": [
+    {
+      "tech": "2D Gaussian Splatting",
+      "reason": "Official training uses CUDA and Gaussian-Splatting research/evaluation license; assess compatible replacement."
+    },
+    {
+      "tech": "SuGaR",
+      "reason": "CUDA training and noncommercial software license."
+    },
+    {
+      "tech": "SHARP",
+      "reason": "Apple model research license excludes commercial product development; CPU inference technically available."
+    },
+    {
+      "tech": "Street Gaussians",
+      "reason": "CUDA and custom dynamic dataset adapter/tracklets; not run."
+    }
+  ],
+  "native_gta_score": null,
+  "eta_085": null,
+  "eta_090": null
+}
