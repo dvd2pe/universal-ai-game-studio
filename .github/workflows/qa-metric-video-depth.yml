@@ -1,0 +1,79 @@
+name: QA Video Depth Anything metric small CPU
+on:
+  push:
+    branches: [qa/geometry-first-adaptive-085]
+    paths: ['.github/workflows/qa-metric-video-depth.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  depth:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      CUDA_VISIBLE_DEVICES: ''
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: qa/entity-qa
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Fetch official small metric model and CPU runtime
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install numpy==1.26.4 pillow==11.3.0 opencv-python-headless==4.11.0.86 einops==0.8.1 easydict tqdm matplotlib
+          sha=$(gh api repos/DepthAnything/Video-Depth-Anything/commits/main --jq .sha)
+          echo "VDA_SOURCE_SHA=$sha"
+          mkdir -p "$RUNNER_TEMP/vda" "$RUNNER_TEMP/outputs"
+          curl -fL --retry 2 --max-time 100 "https://codeload.github.com/DepthAnything/Video-Depth-Anything/tar.gz/$sha" | tar -xz --strip-components=1 -C "$RUNNER_TEMP/vda"
+          curl -fL --retry 2 --max-time 150 https://huggingface.co/depth-anything/Metric-Video-Depth-Anything-Small/resolve/main/metric_video_depth_anything_vits.pth -o "$RUNNER_TEMP/model.pth"
+          echo "3c28432b4e1f0d7bb31cad5151b6313b49457db5aa58d82e85bfb0f8b1311b33  $RUNNER_TEMP/model.pth" | sha256sum -c -
+          python qa/entity-qa/geometry_tech_nonplanar.py fixture "$RUNNER_TEMP/fixture"
+      - name: Measure real temporal depth inference on calibrated seven-view fixture
+        run: |
+          cd "$RUNNER_TEMP/vda"
+          timeout 180s python - <<'PY'
+          import json,os,time,pathlib
+          import numpy as np,torch
+          from PIL import Image
+          from video_depth_anything.video_depth import VideoDepthAnything
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])
+          torch.set_num_threads(2)
+          frames=np.stack([np.asarray(Image.open(x).convert("RGB")) for x in sorted((p/"fixture/images").glob("*.png"))])
+          model=VideoDepthAnything(encoder="vits",features=64,out_channels=[48,96,192,384],metric=True)
+          model.load_state_dict(torch.load(p/"model.pth",map_location="cpu",weights_only=True),strict=True)
+          model.eval()
+          t=time.perf_counter()
+          with torch.inference_mode():
+              depths,fps=model.infer_video_depth(frames,5,input_size=196,device="cpu",fp32=True)
+          dt=time.perf_counter()-t
+          depths=np.asarray(depths)
+          assert depths.shape==(len(frames),frames.shape[1],frames.shape[2]),depths.shape
+          assert np.isfinite(depths).all() and (depths>0).mean()>.95 and np.std(depths)>0
+          r={"scope":"synthetic calibrated scene; inference functionality only; not GTA metric qualification","shape":list(depths.shape),"inference_s":dt,"seconds_per_frame":dt/len(frames),"median_predicted_depth":float(np.median(depths)),"median_depth_by_frame":np.median(depths,axis=(1,2)).tolist(),"positive_fraction":float((depths>0).mean())}
+          np.savez_compressed(p/"outputs/depth.npz",depths=depths)
+          (p/"outputs/depth-receipt.json").write_text(json.dumps(r,indent=2))
+          print("VIDEO_DEPTH_CPU_PASS",json.dumps(r))
+          PY
+      - name: Record actual workflow timing snapshot
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/outputs"
+          python qa/entity-qa/workflow_time_benchmark.py --output "$RUNNER_TEMP/outputs/workflow-time-benchmark.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: metric-depth-cpu-benchmark
+          path: ${{ runner.temp }}/outputs/
+          retention-days: 7
