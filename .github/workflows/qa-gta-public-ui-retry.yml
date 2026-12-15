@@ -1,0 +1,27 @@
+name: QA GTA public player normal UI retry
+on:
+  push:
+    branches: [qa/geometry-first-adaptive-085]
+    paths: ['.github/workflows/qa-gta-public-ui-retry.yml','qa/entity-qa/gta_public_player_ui_retry.cjs']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  public-ui:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: qa/entity-qa
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install Chromium
+        run: |
+          cd qa/entity-qa
+          npm install --no-save playwright@1.58.2
+          npx playwright install chromium
+      - name: Normal public UI test
+        run: node qa/entity-qa/gta_public_player_ui_retry.cjs
