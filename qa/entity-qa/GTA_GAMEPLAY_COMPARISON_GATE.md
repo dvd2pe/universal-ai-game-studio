@@ -19,3 +19,6 @@ The requested video is an actual synchronized comparison of the original authori
 ## Current receipt
 Run 49516295307: HTTP 200; WebAssembly, 12 MP3 and one IFP successful responses; 6 sampled canvases, 2 distinct hashes, 5 identical post-start samples. Non-black rendering but gameplay not verified. Public port identifies itself as breadb web port v1.1.3, unaffiliated with Rockstar. No original files acquired.
 Run 49516785829: visual startup diagnostic, pending receipt.
+
+## Updated acceptance — 2026-12-15
+User now requests SSIM >= 0.90 for synchronized gameplay video. This supersedes 0.95 as the current milestone, not as evidence of completion. Report native full-frame mean and worst frame/region; retain no-regression policy and independent behavioral tests. No static-only or interpolation metric may satisfy gameplay gate. Run 49519255398 reached actual introductory cutscenes (Marco's Bistro and Vice City airport), but timed out after 15 framebuffer samples. No interactive control verified; no mirror. Low-resolution startup probe added to reduce CPU software rendering cost. Authorized source files remain necessary for a complete private editable installation.
