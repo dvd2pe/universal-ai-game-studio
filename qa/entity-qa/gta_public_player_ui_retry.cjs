@@ -6,7 +6,7 @@ const hash=b=>crypto.createHash('sha256').update(b).digest('hex');
  const browser=await chromium.launch({headless:true,args:['--enable-webgl','--use-angle=swiftshader','--enable-unsafe-swiftshader']});
  const context=await browser.newContext({viewport:{width:1366,height:900},locale:'en-US'});
  const page=await context.newPage();
- const report={scope:'ordinary public UI; metadata only',actions:[],resources:[],errors:[],gameplay_verified:false};
+ const report={clickDiagnostics:[],scope:'ordinary public UI; metadata only',actions:[],resources:[],errors:[],gameplay_verified:false};
  const seen=new Set();
  context.on('page',p=>{p.on('pageerror',e=>report.errors.push(String(e).slice(0,160)))});
  page.on('pageerror',e=>report.errors.push(String(e).slice(0,160)));
@@ -21,7 +21,7 @@ const hash=b=>crypto.createHash('sha256').update(b).digest('hex');
    }return false;
  }
  try{
- const nav=await page.goto('https://www.miniplay.com/game/gta-vice-city',{waitUntil:'domcontentloaded',timeout:45000});
+ const nav=await page.goto(process.env.PLAYER_URL||'https://www.miniplay.com/game/gta-vice-city',{waitUntil:'domcontentloaded',timeout:45000});
  report.http=nav?.status();
  if([401,403,429,451].includes(report.http)){report.blocked=true;return;}
  await page.waitForTimeout(5000);
@@ -30,8 +30,22 @@ const hash=b=>crypto.createHash('sha256').update(b).digest('hex');
  await page.waitForTimeout(2500);
  await clickNormal([/^close$/i],'dismiss-visible-dialog');
  for(let i=0;i<2;i++){
-  const clicked=await clickNormal([/^Grand Theft Auto: Vice City\s+PLAY NOW$/i,/^(play|play now|play game|start game|start|jugar|jugar ahora)$/i],'play');
-  if(!clicked)break;await page.waitForTimeout(20000);
+  let clicked=false;
+  // The text visible on screen need not equal the accessibility name.
+  for(const loc of [page.locator('button,a,[role=button]').filter({hasText:/Grand Theft Auto:\s*Vice City\s*PLAY NOW/i}),page.getByText(/^PLAY NOW$/i)]){
+   for(let j=0;j<Math.min(await loc.count().catch(()=>0),4);j++){
+    const l=loc.nth(j);
+    try{
+     if(!await l.isVisible())continue;
+     const details=await l.evaluate(e=>({tag:e.tagName,text:(e.innerText||'').trim().slice(0,100),label:e.getAttribute('aria-label'),role:e.getAttribute('role')}));
+     try{await l.click({timeout:5000});report.actions.push({phase:'play-visible',label:details.text});clicked=true;break;}
+     catch(e){report.clickDiagnostics.push({...details,error:String(e).slice(0,450)});}
+    }catch{}
+   }
+   if(clicked)break;
+  }
+  if(!clicked)clicked=await clickNormal([/^Grand Theft Auto: Vice City\s+PLAY NOW$/i,/^(play|play now|play game|start game|start|jugar|jugar ahora)$/i],'play');
+  if(!clicked)break;await page.waitForTimeout(15000);
  }
  report.pages=[];
  for(const p of context.pages()){
