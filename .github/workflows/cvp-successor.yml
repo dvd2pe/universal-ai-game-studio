@@ -1,0 +1,62 @@
+name: CVP public autonomous issue recovery
+on:
+  push:
+    branches: [qa/stack-all-green]
+    paths: ['.github/workflows/cvp-successor.yml']
+  workflow_dispatch:
+    inputs:
+      parent_run:
+        type: string
+        required: true
+      checkpoint:
+        type: string
+        required: true
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: cvp-public-successor
+  cancel-in-progress: false
+jobs:
+  layer:
+    if: github.ref == 'refs/heads/qa/stack-all-green'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    env:
+      PARENT: ${{ inputs.parent_run || '0' }}
+      EXPECTED: ${{ inputs.checkpoint || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore parent checkpoint
+        if: env.PARENT != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$PARENT" =~ ^[0-9]+$ ]]
+          [[ "$EXPECTED" =~ ^[a-f0-9]{64}$ ]]
+          gh run download "$PARENT" -R "$GITHUB_REPOSITORY" -n cvp-checkpoint -D "$RUNNER_TEMP/cvp"
+          echo "$EXPECTED  $RUNNER_TEMP/cvp/state.json" | sha256sum -c
+      - name: Run next dependency layer
+        run: python3 qa/stack/cvp_successor.py "$RUNNER_TEMP/cvp" "$GITHUB_RUN_ID" "$PARENT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cvp-checkpoint
+          path: ${{ runner.temp }}/cvp/
+          retention-days: 7
+      - name: Autonomous successor or terminal decision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          state="$RUNNER_TEMP/cvp/state.json"
+          decision=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["decision"])' "$state")
+          echo "CVP_DECISION=$decision"
+          if [ "$decision" = CONTINUE ]; then
+            gh workflow run cvp-successor.yml -R "$GITHUB_REPOSITORY" --ref qa/stack-all-green -f parent_run="$GITHUB_RUN_ID" -f checkpoint="$(sha256sum "$state" | cut -d' ' -f1)"
+            echo CVP_SUCCESSOR_DISPATCHED
+          elif [ "$decision" != FIXTURE_COMPLETE_PRODUCTION_BLOCKED ]; then
+            exit 2
+          fi
