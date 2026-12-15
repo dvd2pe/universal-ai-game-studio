@@ -1,0 +1,72 @@
+{
+  "scope": "GTA recovered data; independent functional prototypes, NOT original 2DGS, SuGaR, SHARP or Street Gaussians. Reused development/check views; no independent scene. Previous accepted OpenMVS result retained at .94026755820705.",
+  "surfel": {
+    "configs": 6,
+    "baseline_static": 0.9400807666586485,
+    "candidate_static": 0.9399884281536642,
+    "delta_static": -0.00009233850498414137,
+    "coverage": 0.8435478243021346,
+    "accepted": false
+  },
+  "gaussian_density_mesh": {
+    "configs": 2,
+    "triangles": 2510,
+    "baseline_static": 0.9400807666586485,
+    "candidate_static": 0.9395549540601262,
+    "delta_static": -0.0005258125985220149,
+    "accepted": false
+  },
+  "surfel_and_density_total_elapsed_s": 21.900687721000395,
+  "depth_adapter": {
+    "points": 17492,
+    "max_reprojection_px": 1.7288250917028504e-13,
+    "depth_source": "existing multiview depth, not monocular inference"
+  },
+  "dynamic_object_layer": {
+    "configs": 6,
+    "points": 4846,
+    "train_poses": 8,
+    "check_views": 17,
+    "baseline_check": 0.545563512482829,
+    "candidate_check": 0.5700717088226517,
+    "delta_check": 0.024508196339822774,
+    "baseline_dev": 0.5597350819486829,
+    "candidate_dev": 0.5505150472244973,
+    "elapsed_s": 6.2889834110001175,
+    "accepted": false
+  },
+  "vda": {
+    "model": "Metric Video Depth Anything Small",
+    "transfer_run": 49497740601,
+    "artifact_id": 16858830974,
+    "frames": 15,
+    "load_s": 0.37457017899987477,
+    "inference_s": 6.564801415000147,
+    "elapsed_s": 7.395689404999757,
+    "points": 65895,
+    "median_relative_depth_residual_vs_sfm": 0.6894865617485509,
+    "absolute_metric_scale_verified": false,
+    "positive_fraction": 1,
+    "fusion": {
+      "configs": 6,
+      "elapsed_s": 14.570593290000033,
+      "baseline_static": 0.9400807666586485,
+      "candidate_static": 0.9400896986521248,
+      "delta_static": 0.000008931993476254027,
+      "accepted_local_comparison": true,
+      "promoted_over_previous_global_winner": false,
+      "points": 5785
+    }
+  },
+  "original_upstream_gates": {
+    "two_dgs": "NOT_RUN: CUDA training and upstream license scope; independent surfel prototype only",
+    "sugar": "NOT_RUN: CUDA training and upstream license scope; independent density meshing only",
+    "sharp": "NOT_RUN: research model terms expressly exclude product development; VDA alternative used",
+    "street_gaussians": "NOT_RUN: original requires CUDA, project use registration not submitted; independent object motion only"
+  },
+  "other_blocker": "Open3D transfer job in run 49497740601 failed; model artifact transfer passed",
+  "total_measured_local_s": 50.1559548270001,
+  "bridge_used": false,
+  "gpu_used": false,
+  "native_gta_ssim_new": null
+}
