@@ -1,0 +1,39 @@
+name: QA portable depth and surface CPU runtimes
+on:
+  push:
+    branches: [qa/geometry-first-adaptive-085]
+    paths: ['.github/workflows/qa-portable-depth-surface.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  transfer:
+    strategy:
+      fail-fast: false
+      matrix:
+        tech: [metric-depth-small, open3d]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Fetch pinned tool runtime and verify checksum
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/tool"
+          cd "$RUNNER_TEMP/tool"
+          if [ "${{ matrix.tech }}" = "metric-depth-small" ]; then
+            curl -fL --retry 2 --max-time 100 https://codeload.github.com/DepthAnything/Video-Depth-Anything/tar.gz/4f5ae23172ba60fd7bc11ef671cca678842c7072 -o vda.tgz
+            curl -fL --retry 2 --max-time 120 https://huggingface.co/depth-anything/Metric-Video-Depth-Anything-Small/resolve/main/metric_video_depth_anything_vits.pth -o model.pth
+            echo "3c28432b4e1f0d7bb31cad5151b6313b49457db5aa58d82e85bfb0f8b1311b33  model.pth" | sha256sum -c -
+            python -m pip download --only-binary=:all: --no-deps --dest . einops==0.8.1 easydict==1.13
+          else
+            python -m pip download --only-binary=:all: --no-deps --dest . open3d-cpu==0.19.0
+          fi
+          sha256sum * > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-${{ matrix.tech }}
+          path: ${{ runner.temp }}/tool/
+          retention-days: 1
