@@ -1,0 +1,121 @@
+name: GVP SAM2 private input CPU
+on:
+  push:
+    branches: [qa/gvp-sam-recovery]
+    paths: ['.github/workflows/gvp-sam-private.yml']
+permissions:
+  contents: write
+jobs:
+  private-inference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      OMP_NUM_THREADS: "4"
+      SAM2_BUILD_CUDA: "0"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Receive authorized private source using ephemeral encrypted handoff
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python -m pip -q install cryptography
+          python - <<'PY'
+          import base64, hashlib, json, os, time, urllib.request, urllib.parse, urllib.error
+          from pathlib import Path
+          from cryptography.hazmat.primitives import serialization,hashes
+          from cryptography.hazmat.primitives.asymmetric import rsa,padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          root=Path(os.environ["RUNNER_TEMP"]); rid=os.environ["GITHUB_RUN_ID"]; branch="qa/gvp-sam-recovery"
+          base="https://api.github.com/repos/"+os.environ["GITHUB_REPOSITORY"]+"/contents/qa/gvp-handoff/"+rid
+          headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"gvp-private-handoff"}
+          def api(url, data=None):
+              req=urllib.request.Request(url,headers=headers,data=None if data is None else json.dumps(data).encode(),method="GET" if data is None else "PUT")
+              with urllib.request.urlopen(req,timeout=15) as r: return json.load(r)
+          key=rsa.generate_private_key(public_exponent=65537,key_size=3072)
+          public=key.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo)
+          api(base+"-public.pem",{"message":"GVP ephemeral public key "+rid,"content":base64.b64encode(public).decode(),"branch":branch})
+          print("HANDOFF_PUBLIC_KEY_READY",flush=True)
+          deadline=time.monotonic()+210
+          while time.monotonic()<deadline:
+              try:
+                  d=api(base+"-envelope.json?ref="+urllib.parse.quote(branch,safe="")); e=json.loads(base64.b64decode(d["content"])); break
+              except urllib.error.HTTPError as ex:
+                  if ex.code!=404: raise SystemExit("HANDOFF_LOOKUP_FAILED")
+              time.sleep(2)
+          else: raise SystemExit("HANDOFF_EXPIRED")
+          try:
+              k=key.decrypt(base64.b64decode(e["key"]),padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+              payload=json.loads(AESGCM(k).decrypt(base64.b64decode(e["nonce"]),base64.b64decode(e["data"]),rid.encode()))
+              assert payload["run_id"]==rid and time.time()<payload["expires"]
+              u=urllib.parse.urlparse(payload["url"]); assert u.scheme=="https" and u.hostname.endswith(".oaiusercontent.com") and not u.username
+              with urllib.request.urlopen(urllib.request.Request(payload["url"],headers={"User-Agent":"gvp-private-source"}),timeout=45) as r:
+                  f=urllib.parse.urlparse(r.geturl()); assert f.scheme=="https" and f.hostname.endswith(".oaiusercontent.com")
+                  b=r.read(50_000_001)
+              assert len(b)<=50_000_000 and hashlib.sha256(b).hexdigest()==payload["sha256"]
+              (root/"gvp-private.zip").write_bytes(b)
+              del payload["url"]
+              (root/"gvp-private-config.json").write_text(json.dumps(payload))
+              print("PRIVATE_SOURCE_HASH_VERIFIED")
+          except Exception as e: raise SystemExit("PRIVATE_HANDOFF_REJECTED_"+type(e).__name__)
+          PY
+      - name: Restore SAM2 pinned runtime
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 2 -o sam2.tar.gz https://codeload.github.com/facebookresearch/sam2/tar.gz/2b90b9f5ceec907a1c18123530e92e794ad901a4
+          echo "1f2fbfad3ffa38110368abac76c6ef9df9c282a66d5c2807bc94abf4d2fb30f8  sam2.tar.gz" | sha256sum -c
+          tar xzf sam2.tar.gz
+          curl -fsSL --retry 2 -o sam2.1_hiera_tiny.pt https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt
+          echo "7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69  sam2.1_hiera_tiny.pt" | sha256sum -c
+          python -m pip -q install --index-url https://download.pytorch.org/whl/cpu torch==2.6.0 torchvision==0.21.0
+          python -m pip -q install hydra-core==1.3.2 iopath==0.1.10 pillow numpy tqdm opencv-python-headless
+      - name: Infer on actual private frames and compare fixed prompts
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/sam2-2b90b9f5ceec907a1c18123530e92e794ad901a4"
+          python - <<'PY'
+          import os,io,json,time,zipfile,base64,cv2,torch,numpy as np
+          from pathlib import Path
+          from PIL import Image
+          from sam2.build_sam import build_sam2
+          from sam2.sam2_image_predictor import SAM2ImagePredictor
+          from cryptography.hazmat.primitives import hashes,serialization
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          root=Path(os.environ["RUNNER_TEMP"]); c=json.loads((root/"gvp-private-config.json").read_text())
+          torch.set_num_threads(4); t=time.monotonic()
+          predictor=SAM2ImagePredictor(build_sam2("configs/sam2.1/sam2.1_hiera_t.yaml",str(root/"sam2.1_hiera_tiny.pt"),device="cpu"))
+          load=time.monotonic()-t; out={}; rows=[]; t=time.monotonic()
+          with zipfile.ZipFile(root/"gvp-private.zip") as z, torch.inference_mode():
+              for name,poly in c["polygons"].items():
+                  im=np.asarray(Image.open(io.BytesIO(z.read(name))).convert("RGB").crop(tuple(c["crop"])))
+                  tt=time.monotonic(); predictor.set_image(im); embed=time.monotonic()-tt
+                  gt=np.zeros(im.shape[:2],np.uint8);cv2.fillPoly(gt,[np.array(poly,np.int32)],1); gt=gt.astype(bool)
+                  candidates=[]
+                  for label, box, points, point_labels in [
+                      ("box",[40,1,140,249],None,None),
+                      ("box_and_positive",[40,1,140,249],[[87,67],[86,18]],[1,1]),
+                      ("box_pos_neg",[40,1,140,249],[[87,67],[86,18],[31,130],[151,130]],[1,1,0,0])]:
+                      tt=time.monotonic()
+                      masks,scores,_=predictor.predict(box=np.array(box),point_coords=None if points is None else np.array(points),point_labels=None if point_labels is None else np.array(point_labels),multimask_output=False)
+                      elapsed=time.monotonic()-tt; mask=masks[0].astype(bool)
+                      score=float((mask&gt).sum()/max(1,(mask|gt).sum()))
+                      buf=io.BytesIO();Image.fromarray(mask.astype(np.uint8)*255).save(buf,format="PNG")
+                      out[name+":"+label]=base64.b64encode(buf.getvalue()).decode()
+                      candidates.append(dict(method=label,iou=score,seconds=elapsed,area=int(mask.sum())))
+                  rows.append(dict(frame=name,embedding_s=embed,candidates=candidates))
+          summary=dict(scope="actual private screenshots; rough polygons; same previously examined sequence; exploratory not semantic or production qualification",load_s=load,wall_s=time.monotonic()-t,frames=len(rows),rows=rows,production_green=False)
+          print("GVP_PRIVATE_SAM_RECEIPT",json.dumps(summary))
+          key=serialization.load_pem_public_key(c["result_public_key"].encode());k=AESGCM.generate_key(bit_length=256);nonce=os.urandom(12)
+          ct=AESGCM(k).encrypt(nonce,json.dumps(out).encode(),os.environ["GITHUB_RUN_ID"].encode())
+          wrapped=key.encrypt(k,padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+          enc=lambda x:base64.b64encode(x).decode()
+          print("GVP_ENCRYPTED_MASKS",json.dumps(dict(key=enc(wrapped),nonce=enc(nonce),data=enc(ct))))
+          PY
+      - name: Delete private input
+        if: always()
+        run: rm -f "$RUNNER_TEMP/gvp-private.zip" "$RUNNER_TEMP/gvp-private-config.json"
