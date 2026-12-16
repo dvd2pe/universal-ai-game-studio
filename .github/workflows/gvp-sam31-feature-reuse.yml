@@ -1,0 +1,63 @@
+name: GVP SAM 3.1 feature reuse benchmark
+on:
+  push:
+    branches: [qa/gvp-sam-recovery]
+    paths: ['.github/workflows/gvp-sam31-feature-reuse.yml']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Restore qualified detector
+        run: |
+          set -euo pipefail
+          pip install --index-url https://download.pytorch.org/whl/cpu torch==2.10.0 torchvision==0.25.0
+          pip install transformers==5.10.2 accelerate pillow
+          curl -fsSL --retry 2 https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/transformers/model_doc/sam-car.png -o "$RUNNER_TEMP/car.png"
+      - name: Compare repeated encoding and feature reuse
+        run: |
+          python - <<'PY'
+          import json,os,time,torch
+          from PIL import Image
+          from transformers import Sam3Model,Sam3Processor
+          torch.set_num_threads(4)
+          repo="unsloth/sam3.1";rev="6cfffd097f83c94fdedf56e8d09d4f89174b733e"
+          model=Sam3Model.from_pretrained(repo,revision=rev,dtype=torch.float32,use_safetensors=True,trust_remote_code=False).eval()
+          proc=Sam3Processor.from_pretrained(repo,revision=rev,trust_remote_code=False)
+          image=Image.open(os.path.join(os.environ["RUNNER_TEMP"],"car.png")).convert("RGB")
+          prompts=("car","wheel")
+          def post(out, inp):
+              return proc.post_process_instance_segmentation(out,threshold=.5,mask_threshold=.5,target_sizes=inp["original_sizes"].tolist())[0]
+          with torch.inference_mode():
+              inputs=[proc(images=image,text=p,return_tensors="pt") for p in prompts]
+              t=time.monotonic()
+              full=[post(model(**inp),inp) for inp in inputs]
+              full_s=time.monotonic()-t
+              t=time.monotonic()
+              features=model.get_vision_features(pixel_values=inputs[0]["pixel_values"])
+              embed_s=time.monotonic()-t
+              heads=[];cached=[]
+              for inp in inputs:
+                  t=time.monotonic()
+                  cached.append(post(model(vision_embeds=features,input_ids=inp["input_ids"],attention_mask=inp.get("attention_mask")),inp))
+                  heads.append(time.monotonic()-t)
+          rows=[]
+          for prompt,a,b in zip(prompts,full,cached):
+              equal_count=len(a["masks"])==len(b["masks"])
+              equal_masks=equal_count and torch.equal(a["masks"],b["masks"])
+              score_delta=float((a["scores"]-b["scores"]).abs().max()) if equal_count and len(a["scores"]) else None
+              rows.append(dict(prompt=prompt,count=len(a["masks"]),equal_masks=equal_masks,max_score_delta=score_delta))
+          total=embed_s+sum(heads)
+          report=dict(scope="same public image and same SAM3.1 detector; no video tracker; no independent segmentation ground truth",full_s=full_s,reuse_s=total,embed_s=embed_s,heads_s=heads,speedup=full_s/total,rows=rows,production_green=False)
+          print("GVP_SAM31_REUSE_RECEIPT",json.dumps(report),flush=True)
+          assert all(r["equal_masks"] and r["max_score_delta"] is not None and r["max_score_delta"]<=1e-5 for r in rows)
+          PY
