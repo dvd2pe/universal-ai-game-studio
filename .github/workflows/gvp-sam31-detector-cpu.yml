@@ -1,0 +1,51 @@
+name: GVP SAM 3.1 detector CPU qualification
+on:
+  push:
+    branches: [qa/gvp-sam-recovery]
+    paths: ['.github/workflows/gvp-sam31-detector-cpu.yml']
+permissions:
+  contents: read
+jobs:
+  detector:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install CPU runtime and public example
+        run: |
+          set -euo pipefail
+          pip install --index-url https://download.pytorch.org/whl/cpu torch==2.10.0 torchvision==0.25.0
+          pip install transformers==5.10.2 accelerate pillow
+          curl -fsSL --retry 2 https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/transformers/model_doc/sam-car.png -o "$RUNNER_TEMP/car.png"
+      - name: Execute SAM 3.1 BF16 detector on CPU
+        run: |
+          python - <<'PY'
+          import json,os,time,torch
+          from PIL import Image
+          from transformers import Sam3Model,Sam3Processor
+          torch.set_num_threads(4)
+          repo="unsloth/sam3.1"; rev="6cfffd097f83c94fdedf56e8d09d4f89174b733e"
+          t=time.monotonic()
+          model=Sam3Model.from_pretrained(repo,revision=rev,dtype=torch.float32,use_safetensors=True,trust_remote_code=False).eval()
+          processor=Sam3Processor.from_pretrained(repo,revision=rev,trust_remote_code=False)
+          load=time.monotonic()-t
+          image=Image.open(os.path.join(os.environ["RUNNER_TEMP"],"car.png")).convert("RGB")
+          rows=[]
+          for prompt in ("car","wheel","elephant"):
+              t=time.monotonic()
+              inp=processor(images=image,text=prompt,return_tensors="pt")
+              with torch.inference_mode(): output=model(**inp)
+              result=processor.post_process_instance_segmentation(output,threshold=.5,mask_threshold=.5,target_sizes=inp["original_sizes"].tolist())[0]
+              masks=result["masks"]
+              row={"prompt":prompt,"count":len(masks),"scores":result["scores"].tolist(),"mask_areas":masks.flatten(1).sum(1).tolist(),"seconds":time.monotonic()-t}
+              rows.append(row)
+              print("GVP_SAM31_DETECTOR_ROW",json.dumps(row),flush=True)
+          print("GVP_SAM31_DETECTOR_RECEIPT",json.dumps(dict(model=repo,revision=rev,scope="third-party BF16 conversion of SAM3.1 image detector, FP32 CPU execution, public image; not official video tracker or GTA",load_seconds=load,rows=rows,tracking=False,production_green=False)),flush=True)
+          assert rows[0]["count"]>0 and max(rows[0]["mask_areas"])>0
+          PY
