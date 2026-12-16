@@ -1,0 +1,176 @@
+name: CVP GTA global sparse calibration holdout
+on:
+  push:
+    branches: [qa/gvp-sam-recovery]
+    paths: ['.github/workflows/cvp-gta-global-calibration.yml']
+permissions:
+  contents: write
+  actions: read
+jobs:
+  rig:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Recover encrypted previous neural output with one-time key handoff
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          pip install cryptography numpy
+          python - <<'PY'
+          import base64,hashlib,json,os,re,time,urllib.request,urllib.error,urllib.parse,zipfile,io
+          from pathlib import Path
+          import numpy as np
+          from cryptography.hazmat.primitives import serialization,hashes
+          from cryptography.hazmat.primitives.asymmetric import rsa,padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          rid=os.environ["GITHUB_RUN_ID"];root=Path(os.environ["RUNNER_TEMP"]);branch="qa/gvp-sam-recovery"
+          repo=os.environ["GITHUB_REPOSITORY"];base="https://api.github.com/repos/"+repo
+          headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"gvp-pose-worker"}
+          def req(url,data=None):
+              r=urllib.request.Request(url,headers=headers,data=None if data is None else json.dumps(data).encode(),method="GET" if data is None else "PUT")
+              with urllib.request.urlopen(r,timeout=30) as f:return f.read()
+          k=rsa.generate_private_key(public_exponent=65537,key_size=3072)
+          p=k.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo)
+          path=base+"/contents/qa/gvp-handoff/"+rid
+          req(path+"-public.pem",{"message":"[skip ci] ephemeral pose key "+rid,"content":base64.b64encode(p).decode(),"branch":branch})
+          for _ in range(100):
+              try:
+                  d=json.loads(req(path+"-envelope.json?ref="+urllib.parse.quote(branch,safe="")))
+                  e=json.loads(base64.b64decode(d["content"]));break
+              except urllib.error.HTTPError as ex:
+                  if ex.code!=404:raise
+                  time.sleep(2)
+          else:raise SystemExit("HANDOFF_EXPIRED")
+          wrap=k.decrypt(base64.b64decode(e["key"]),padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+          c=json.loads(AESGCM(wrap).decrypt(base64.b64decode(e["nonce"]),base64.b64decode(e["data"]),rid.encode()))
+          assert c["run_id"]==rid and time.time()<c["expires"]
+          # Only ciphertext already emitted by the prior job is recovered.
+          # GitHub returns a signed storage URL; never forward its API token to storage.
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          try:
+              with urllib.request.build_opener(NoRedirect).open(urllib.request.Request(base+"/actions/jobs/153756842980/logs",headers=headers),timeout=30) as f:
+                  raw=f.read().decode()
+          except urllib.error.HTTPError as ex:
+              if ex.code not in (301,302,303,307,308):raise
+              location=ex.headers["Location"];u=urllib.parse.urlparse(location)
+              assert u.scheme=="https" and u.hostname and (u.hostname.endswith(".blob.core.windows.net") or u.hostname.endswith(".actions.githubusercontent.com") or u.hostname.endswith(".githubusercontent.com"))
+              with urllib.request.urlopen(urllib.request.Request(location,headers={"User-Agent":"gvp-pose-worker"}),timeout=30) as f:
+                  raw=f.read().decode()
+          h=next(x for x in raw.splitlines() if "CVP_WORLD_HEADER {" in x)
+          header=json.loads(h[h.index("{"):])
+          chunks=sorted((int(a),b) for a,b in re.findall(r"CVP_WORLD_CHUNK (\d+) ([A-Za-z0-9+/=]+)\s*$",raw,re.M))
+          assert [x[0] for x in chunks]==list(range(len(chunks)))
+          data="".join(x[1] for x in chunks);assert len(data)==header["length"]
+          ct=base64.b64decode(data)
+          assert hashlib.sha256(ct).hexdigest()==header["sha256"]=="a47f8a3780b493c29161e9e878b229fa729e1429a8e3ff24030edafd562acb0a"
+          payload=AESGCM(base64.b64decode(c["result_key"])).decrypt(base64.b64decode(header["nonce"]),ct,b"49892475691")
+          with zipfile.ZipFile(io.BytesIO(payload)) as z:
+              report=json.loads(z.read("report.json"))
+              assert report["best"]["registered"]==45 and report["best"]["points3D"]==1795
+              model=root/"sparse";model.mkdir()
+              for name in ("cameras.bin","images.bin","points3D.bin"):
+                  (model/name).write_bytes(z.read(name))
+          (root/"result-public.pem").write_text(c["result_public_key"])
+          print("CVP_SPARSE_DECRYPTION_PASS 45 1795",flush=True)
+          PY
+      - name: Global sparse bundle adjustment with fixed held-out observations
+        run: |
+          set -euo pipefail
+          pip install pycolmap==3.11.1 scipy==1.15.3 pillow==11.3.0
+          python - <<'PY'
+          import os,json,time,io,zipfile,base64,hashlib
+          from pathlib import Path
+          import numpy as np
+          import pycolmap as pc
+          from scipy.optimize import least_squares
+          from scipy.sparse import lil_matrix
+          from scipy.spatial.transform import Rotation
+          from cryptography.hazmat.primitives import serialization,hashes
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          root=Path(os.environ["RUNNER_TEMP"]);t=time.monotonic()
+          rec=pc.Reconstruction(str(root/"sparse"))
+          ims=sorted(rec.images.values(),key=lambda i:i.name)
+          pts=sorted(rec.points3D.items());pids={pid:i for i,(pid,_) in enumerate(pts)}
+          ids={im.image_id:i for i,im in enumerate(ims)}
+          assert len(ims)==45 and len(pts)==1795 and len(rec.cameras)==1
+          cam=next(iter(rec.cameras.values()));intr=np.array(cam.params,dtype=float);assert len(intr)==4 and min(intr[:2])>0
+          cameras=np.array([np.r_[Rotation.from_matrix(im.cam_from_world().rotation.matrix()).as_rotvec(),im.cam_from_world().translation] for im in ims])
+          points=np.array([p.xyz for _,p in pts]);colors=np.array([p.color for _,p in pts])
+          ci=[];pi=[];uv=[]
+          for j,im in enumerate(ims):
+              for q in im.points2D:
+                  if q.has_point3D() and q.point3D_id in pids:
+                      ci.append(j);pi.append(pids[q.point3D_id]);uv.append(q.xy)
+          ci=np.asarray(ci);pi=np.asarray(pi);uv=np.asarray(uv);N=len(ci)
+          # Hold out at most one observation per track of >=3 views.
+          rng=np.random.default_rng(20261216);hold=np.zeros(N,bool)
+          for p in range(len(pts)):
+              ix=np.flatnonzero(pi==p)
+              if len(ix)>=3 and rng.random()<.8:hold[rng.choice(ix)]=True
+          train=~hold;assert hold.sum()>100 and len(set(ci[train]))==45
+          # Freeze two camera poses to remove gauge; all remaining cameras and all
+          # 3D points optimized, fixed original intrinsics (no FOV overfit).
+          fixed=[0,int(np.argmax(np.linalg.norm(cameras[:,3:]-cameras[0,3:],axis=1)))]
+          free=[i for i in range(45) if i not in fixed];lookup={c:k for k,c in enumerate(free)}
+          K=6*len(free);x0=np.r_[cameras[free].ravel(),points.ravel()]
+          def unpack(x):
+              c=cameras.copy();c[free]=x[:K].reshape(-1,6)
+              return c,x[K:].reshape(-1,3)
+          def residual(x,sel):
+              c,p=unpack(x);i=ci[sel];j=pi[sel]
+              xyz=Rotation.from_rotvec(c[i,:3]).apply(p[j])+c[i,3:]
+              z=xyz[:,2];z=np.where(np.abs(z)<1e-8,1e-8,z)
+              return (xyz[:,:2]/z[:,None]*intr[:2]+intr[2:]-uv[sel]).ravel()
+          J=lil_matrix((2*int(train.sum()),len(x0)),dtype=np.int8)
+          for k,(i,j) in enumerate(zip(ci[train],pi[train])):
+              if i in lookup:J[2*k:2*k+2,6*lookup[i]:6*lookup[i]+6]=1
+              J[2*k:2*k+2,K+3*j:K+3*j+3]=1
+          J=J.tocsr()
+          def stats(x,sel):
+              d=np.linalg.norm(residual(x,sel).reshape(-1,2),axis=1)
+              return dict(n=len(d),mean=float(d.mean()),median=float(np.median(d)),p95=float(np.percentile(d,95)))
+          base_train=stats(x0,train);base_hold=stats(x0,hold);rows=[];best=x0;best_name="baseline";best_score=base_hold["mean"]
+          # Same fixed observations, no dropping points or camera coverage.
+          # The held-out observations were used in the original COLMAP solution,
+          # so this is a retrospective diagnostic, not independent generalization.
+          for loss in ("linear","soft_l1","huber"):
+              start=time.monotonic()
+              fit=least_squares(lambda x:residual(x,train),x0,jac_sparsity=J,loss=loss,f_scale=.75,max_nfev=18,ftol=1e-5,xtol=1e-5,gtol=1e-5)
+              tr=stats(fit.x,train);te=stats(fit.x,hold)
+              c,p=unpack(fit.x)
+              xyz=Rotation.from_rotvec(c[ci,:3]).apply(p[pi])+c[ci,3:]
+              positive=bool((xyz[:,2]>0).all())
+              per_view=[]
+              for i in range(45):
+                  sel=hold&(ci==i)
+                  if sel.any():per_view.append(dict(camera=i,before=stats(x0,sel)["mean"],after=stats(fit.x,sel)["mean"]))
+              regressions=sum(v["after"]>v["before"]+1e-8 for v in per_view)
+              accepted=positive and tr["mean"]<=base_train["mean"] and te["mean"]<best_score and te["p95"]<=base_hold["p95"] and regressions==0
+              row=dict(loss=loss,train=tr,holdout=te,per_camera_regressions=regressions,holdout_cameras=len(per_view),positive_depth=positive,accepted=accepted,nfev=fit.nfev,seconds=time.monotonic()-start)
+              rows.append(row);print("CVP_BA_CANDIDATE",json.dumps(row),flush=True)
+              if accepted:best=fit.x.copy();best_name=loss;best_score=te["mean"]
+          report=dict(scope="actual 45-camera sparse checkpoint, retrospective observation holdout already seen by baseline; no independent visual QA",cameras=45,points=1795,observations=N,train=base_train,holdout=base_hold,all_baseline=stats(x0,np.ones(N,bool)),fixed_cameras=fixed,rows=rows,winner=best_name,elapsed_s=time.monotonic()-t,production_green=False)
+          print("CVP_BA_RECEIPT",json.dumps(report),flush=True)
+          buf=io.BytesIO()
+          with zipfile.ZipFile(buf,"w",compression=zipfile.ZIP_DEFLATED) as z:
+              z.writestr("report.json",json.dumps(report))
+              c,p=unpack(best);a=io.BytesIO();np.savez_compressed(a,cameras=c,points=p,colors=colors,intrinsics=intr,frame_names=np.array([im.name for im in ims]));z.writestr("calibration.npz",a.getvalue())
+          pub=serialization.load_pem_public_key((root/"result-public.pem").read_bytes());k=AESGCM.generate_key(bit_length=256);nonce=os.urandom(12)
+          ct=AESGCM(k).encrypt(nonce,buf.getvalue(),os.environ["GITHUB_RUN_ID"].encode())
+          wrapped=pub.encrypt(k,padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+          enc=lambda x:base64.b64encode(x).decode();data=enc(ct)
+          print("CVP_BA_HEADER",json.dumps(dict(key=enc(wrapped),nonce=enc(nonce),length=len(data),sha256=hashlib.sha256(ct).hexdigest())),flush=True)
+          for i in range(0,len(data),4000):print("CVP_BA_CHUNK",i//4000,data[i:i+4000],flush=True)
+          PY
+      - name: Cleanup private calibration
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/sparse" "$RUNNER_TEMP/result-public.pem"
