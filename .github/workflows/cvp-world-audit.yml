@@ -18,7 +18,7 @@ jobs:
         run: |
           set -euo pipefail
           python - <<'PY'
-          import json,os,subprocess,re,time,math,base64,hashlib
+          import json,os,subprocess,re,time,math,base64,hashlib,urllib.request,urllib.error,urllib.parse
           repo=os.environ["GITHUB_REPOSITORY"];rid=os.environ["SOURCE_RUN"]
           def api(path):
               return json.loads(subprocess.check_output(["gh","api",path]))
@@ -33,7 +33,17 @@ jobs:
           assert run["status"]=="completed" and run["conclusion"]=="success"
           jobs=api(f"repos/{repo}/actions/runs/{rid}/jobs")["jobs"]
           assert len(jobs)==1 and jobs[0]["conclusion"]=="success"
-          raw=subprocess.check_output(["gh","api",f"repos/{repo}/actions/jobs/{jobs[0]['id']}/logs"],text=True)
+          # API authorization belongs only to api.github.com, not signed storage.
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          req=urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/jobs/{jobs[0]['id']}/logs",headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"cvp-world-audit"})
+          try:
+              with urllib.request.build_opener(NoRedirect).open(req,timeout=30) as f:raw=f.read().decode()
+          except urllib.error.HTTPError as ex:
+              if ex.code not in (301,302,303,307,308):raise
+              location=ex.headers["Location"];u=urllib.parse.urlparse(location)
+              assert u.scheme=="https" and u.hostname and (u.hostname.endswith(".blob.core.windows.net") or u.hostname.endswith(".actions.githubusercontent.com") or u.hostname.endswith(".githubusercontent.com"))
+              with urllib.request.urlopen(urllib.request.Request(location,headers={"User-Agent":"cvp-world-audit"}),timeout=30) as f:raw=f.read().decode()
           def line(marker):
               matches=re.findall(r"^\d{4}-\d{2}-\d{2}T[0-9:.]+Z "+marker+r" (\{.*\})\s*$",raw,re.M)
               assert len(matches)==1,marker
@@ -61,6 +71,6 @@ jobs:
           encoded="".join(b for i,b in chunks)
           assert len(encoded)==header["length"]
           assert hashlib.sha256(base64.b64decode(encoded,validate=True)).hexdigest()==header["sha256"]
-          result=dict(source_run=rid,source_job=jobs[0]["id"],source_frame_count=45,best=best,baseline=baseline,dominance=dominates,encrypted_checkpoint_verified=True,ciphertext_sha256=header["sha256"],decryption_verified=False,scope="independent sparse selection and encrypted checkpoint integrity; no dense world, visual parity, or metric calibration",next_action="RECOVER_AND_VALIDATE_SPARSE_CHECKPOINT" if dominates else "REJECT_CANDIDATE",production_green=False,elapsed_seconds=time.monotonic()-started)
+          result=dict(source_run=rid,source_job=jobs[0]["id"],source_frame_count=45,best=best,baseline=baseline,dominance=dominates,encrypted_checkpoint_verified=True,ciphertext_sha256=header["sha256"],decryption_verified=False,scope="independent sparse selection and encrypted checkpoint integrity; no dense world, visual parity, or metric calibration",next_action="RECOVER_AND_VALIDATE_SPARSE_CHECKPOINT" if dominates else "RETAIN_SEPARATE_CANDIDATE_COMPARE_COMMON_VIEWS",production_green=False,elapsed_seconds=time.monotonic()-started)
           print("CVP_WORLD_INDEPENDENT_RECEIPT",json.dumps(result),flush=True)
           PY
