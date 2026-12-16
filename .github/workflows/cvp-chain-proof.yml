@@ -1,0 +1,106 @@
+name: CVP bounded workflow recursion proof
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/cvp-chain-proof.yml']
+  workflow_dispatch:
+    inputs:
+      root:
+        required: true
+        type: string
+      parent:
+        required: true
+        type: string
+      generation:
+        required: true
+        type: string
+permissions:
+  actions: write
+  contents: write
+jobs:
+  qualify:
+    if: github.ref_name == 'main' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CHAIN_ROOT: ${{ inputs.root }}
+      CHAIN_PARENT: ${{ inputs.parent }}
+      CHAIN_GENERATION: ${{ inputs.generation }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 7622b2f5401d5caeae38fb5b7f064d801815633b
+          persist-credentials: false
+      - name: Independently validate predecessor and execute next CPU gate
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import base64,hashlib,importlib.util,json,os,re,subprocess,sys,time
+          from pathlib import Path
+          repo=os.environ["GITHUB_REPOSITORY"];rid=os.environ["GITHUB_RUN_ID"]
+          event=os.environ["GITHUB_EVENT_NAME"]
+          root=rid if event=="push" else os.environ["CHAIN_ROOT"]
+          parent=None if event=="push" else os.environ["CHAIN_PARENT"]
+          gen=1 if event=="push" else int(os.environ["CHAIN_GENERATION"])
+          assert re.fullmatch(r"[0-9]{1,20}",root) and gen in (1,2,3)
+          assert (gen==1 and event=="push") or (gen in (2,3) and event=="workflow_dispatch" and re.fullmatch(r"[0-9]{1,20}",parent or ""))
+          def api(path):return json.loads(subprocess.check_output(["gh","api",path]))
+          def receipt(n):return f"repos/{repo}/contents/qa/cvp-chain-evidence/{root}-{n}.json"
+          def load(n):return json.loads(base64.b64decode(api(receipt(n)+"?ref=main")["content"]))
+          def sha(obj):return hashlib.sha256(json.dumps(obj,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+          previous=None
+          if gen>1:
+              for _ in range(35):
+                  p=api(f"repos/{repo}/actions/runs/{parent}")
+                  assert p["head_repository"]["full_name"]==repo and p["path"]==".github/workflows/cvp-chain-proof.yml" and p["head_branch"]=="main" and p["run_attempt"]==1
+                  if p["status"]=="completed":break
+                  time.sleep(2)
+              assert p["status"]=="completed" and p["conclusion"]=="success"
+              previous=load(gen-1);assert previous["run_id"]==parent and previous["root"]==root and previous["generation"]==gen-1 and previous["passed"] is True
+              assert p["head_sha"]==previous["workflow_sha"]==os.environ["GITHUB_SHA"]
+              print("CVP_PREDECESSOR_VERIFIED",parent,sha(previous),flush=True)
+          started=time.monotonic()
+          sys.path.insert(0,str(Path("qa").resolve()))
+          spec=importlib.util.spec_from_file_location("glm_plan_gate",Path("qa/glm-plan-gate.py"))
+          gate=importlib.util.module_from_spec(spec);sys.modules[spec.name]=gate;spec.loader.exec_module(gate)
+          from plan_adapter import prepare,accept
+          if gen==1:
+              subprocess.run([sys.executable,"qa/glm-plan-gate.py"],check=True)
+              count=10
+          elif gen==2:
+              ledger={"tasks":{"REBUILD_WORLD":{"state":"RED","priority":0,"capacity_verified":True,"input_verified":True,"variants":["inventory","recover"],"attempted":["recover"]},"INTEGRATE_CHARACTER":{"state":"RED","priority":0,"capacity_verified":True,"input_verified":True,"deps":["REBUILD_WORLD"],"variants":["native"]}}}
+              identity=dict(provider="modal-self-hosted",model=gate.MODEL,revision=gate.REV,quantization=gate.QUANT)
+              q=prepare(ledger);assert q["status"]=="READY_FOR_AUTHORIZED_MODEL" and len(q["prompt"])<=4000 and len(q["request"]["choices"])==1
+              raw=json.dumps(dict(ledger_digest=gate.digest(ledger),action="REBUILD_WORLD",variant="inventory"))
+              r=dict(content=raw,finish_reason="stop")
+              assert accept(ledger,r,identity)["dispatch"] is False
+              def reject(fn):
+                  try:fn()
+                  except ValueError:return
+                  raise AssertionError("fail-closed expected")
+              reject(lambda:accept(ledger,dict(r,finish_reason="length"),identity))
+              reject(lambda:accept(ledger,r,dict(identity,provider="other")))
+              reject(lambda:accept(ledger,dict(r,content=json.dumps(dict(json.loads(raw),variant="recover"))),identity))
+              reject(lambda:accept(ledger,dict(r,content=json.dumps(dict(json.loads(raw),certified=True))),identity))
+              l=gate.apply_observation(ledger,accept(ledger,r,identity),dict(action="REBUILD_WORLD",variant="inventory",result="PASS"))
+              assert l["tasks"]["REBUILD_WORLD"]["state"]=="RED" and prepare(l)["status"]=="HOLD"
+              count=7
+          else:
+              first=load(1);second=load(2)
+              assert first["root"]==second["root"]==root
+              assert first["run_id"]==root and second["parent"]==root and second["previous_digest"]==sha(first)
+              assert first["tests"]==10 and second["tests"]==7
+              assert first["run_id"]!=second["run_id"]!=rid
+              assert first["scope"]==second["scope"]=="CPU_FIXTURE_NO_MODEL"
+              count=5
+          result=dict(root=root,parent=parent,generation=gen,run_id=rid,workflow_sha=os.environ["GITHUB_SHA"],previous_digest=sha(previous) if previous else None,passed=True,tests=count,seconds=time.monotonic()-started,scope="CPU_FIXTURE_NO_MODEL",gpu_dispatched=False,product_certified=False)
+          # Atomic create-only claim. A duplicate generation cannot launch a successor.
+          payload=dict(message="[skip ci] CVP bounded CPU proof "+root+" generation "+str(gen),branch="main",content=base64.b64encode(json.dumps(result,sort_keys=True).encode()).decode())
+          subprocess.run(["gh","api","--method","PUT",receipt(gen),"--input","-"],input=json.dumps(payload).encode(),stdout=subprocess.DEVNULL,check=True)
+          print("CVP_CHAIN_RECEIPT",json.dumps(result),flush=True)
+          if gen<3:
+              subprocess.run(["gh","workflow","run","cvp-chain-proof.yml","--repo",repo,"--ref","main","-f","root="+root,"-f","parent="+rid,"-f","generation="+str(gen+1)],check=True)
+              print("CVP_SUCCESSOR_DISPATCHED",gen+1,flush=True)
+          else:print("CVP_CHAIN_STOP BOUNDED_3_GENERATIONS_NO_GPU",flush=True)
+          PY
