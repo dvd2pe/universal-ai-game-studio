@@ -1,0 +1,126 @@
+name: CVP GTA walk world COLMAP recovery
+on:
+  push:
+    branches: [qa/gvp-sam-recovery]
+    paths: ['.github/workflows/cvp-gta-walk-world.yml']
+permissions:
+  contents: write
+jobs:
+  body:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    env:
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+      MOMENTUM_ENABLED: "0"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Receive authorized private source using ephemeral encrypted handoff
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python -m pip -q install cryptography
+          python - <<'PY'
+          import base64, hashlib, json, os, time, urllib.request, urllib.parse, urllib.error
+          from pathlib import Path
+          from cryptography.hazmat.primitives import serialization,hashes
+          from cryptography.hazmat.primitives.asymmetric import rsa,padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          root=Path(os.environ["RUNNER_TEMP"]); rid=os.environ["GITHUB_RUN_ID"]; branch="qa/gvp-sam-recovery"
+          base="https://api.github.com/repos/"+os.environ["GITHUB_REPOSITORY"]+"/contents/qa/gvp-handoff/"+rid
+          headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"gvp-private-handoff"}
+          def api(url, data=None):
+              req=urllib.request.Request(url,headers=headers,data=None if data is None else json.dumps(data).encode(),method="GET" if data is None else "PUT")
+              with urllib.request.urlopen(req,timeout=15) as r: return json.load(r)
+          key=rsa.generate_private_key(public_exponent=65537,key_size=3072)
+          public=key.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo)
+          api(base+"-public.pem",{"message":"GVP ephemeral public key "+rid,"content":base64.b64encode(public).decode(),"branch":branch})
+          print("HANDOFF_PUBLIC_KEY_READY",flush=True)
+          deadline=time.monotonic()+210
+          while time.monotonic()<deadline:
+              try:
+                  d=api(base+"-envelope.json?ref="+urllib.parse.quote(branch,safe="")); e=json.loads(base64.b64decode(d["content"])); break
+              except urllib.error.HTTPError as ex:
+                  if ex.code!=404: raise SystemExit("HANDOFF_LOOKUP_FAILED")
+              time.sleep(2)
+          else: raise SystemExit("HANDOFF_EXPIRED")
+          try:
+              k=key.decrypt(base64.b64decode(e["key"]),padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+              payload=json.loads(AESGCM(k).decrypt(base64.b64decode(e["nonce"]),base64.b64decode(e["data"]),rid.encode()))
+              assert payload["run_id"]==rid and time.time()<payload["expires"]
+              u=urllib.parse.urlparse(payload["url"]); assert u.scheme=="https" and u.hostname.endswith(".oaiusercontent.com") and not u.username
+              with urllib.request.urlopen(urllib.request.Request(payload["url"],headers={"User-Agent":"gvp-private-source"}),timeout=45) as r:
+                  f=urllib.parse.urlparse(r.geturl()); assert f.scheme=="https" and f.hostname.endswith(".oaiusercontent.com")
+                  b=r.read(50_000_001)
+              assert len(b)<=50_000_000 and hashlib.sha256(b).hexdigest()==payload["sha256"]
+              (root/"gvp-private.zip").write_bytes(b)
+              del payload["url"]
+              (root/"gvp-private-config.json").write_text(json.dumps(payload))
+              print("PRIVATE_SOURCE_HASH_VERIFIED")
+          except Exception as e: raise SystemExit("PRIVATE_HANDOFF_REJECTED_"+type(e).__name__)
+          PY
+      - name: Reconstruct same 45-frame static world reference using stronger COLMAP connectivity
+        run: |
+          set -euo pipefail
+          pip install pycolmap==3.11.1 numpy==1.26.4 pillow==11.3.0
+          python - <<'PY'
+          import os,json,hashlib,subprocess,zipfile,time,base64,io
+          from pathlib import Path
+          import pycolmap as pc
+          from PIL import Image,ImageDraw
+          from cryptography.hazmat.primitives import serialization,hashes
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          root=Path(os.environ["RUNNER_TEMP"]);cfg=json.loads((root/"gvp-private-config.json").read_text())
+          p=root/"world";p.mkdir()
+          with zipfile.ZipFile(root/"gvp-private.zip") as z:
+              name=next(x for x in z.namelist() if x.endswith(".webm"))
+              video=z.read(name)
+          assert hashlib.sha256(video).hexdigest()=="a2505c30c45126a1d6d35b54e9691d65261641b880e844f2dbcd5748b8e17d39"
+          (p/"source.webm").write_bytes(video)
+          frames=p/"frames";masks=p/"masks";models=p/"models"
+          for d in (frames,masks,models):d.mkdir()
+          subprocess.run(["ffmpeg","-v","error","-ss","241.4","-i",str(p/"source.webm"),"-t","30","-vf","fps=1.5,crop=960:490:0:0","-threads","2",str(frames/"%04d.png")],check=True)
+          paths=sorted(frames.glob("*.png"));assert len(paths)==45
+          mask=Image.new("L",(960,490),255);draw=ImageDraw.Draw(mask)
+          for rect in [(0,0,265,105),(385,0,600,60),(700,0,959,135),(0,340,170,489),(740,365,959,489),(245,245,650,489)]:draw.rectangle(rect,fill=0)
+          for path in paths:mask.save(masks/(path.name+".png"))
+          unique=len({hashlib.sha256(path.read_bytes()).hexdigest() for path in paths})
+          t=time.monotonic();db=str(p/"colmap.db")
+          pc.extract_features(db,str(frames),camera_mode=pc.CameraMode.SINGLE,camera_model="PINHOLE",reader_options=pc.ImageReaderOptions(mask_path=str(masks)),sift_options=pc.SiftExtractionOptions(max_num_features=4096,num_threads=2),device=pc.Device.cpu)
+          feature_s=time.monotonic()-t
+          print("CVP_WORLD_FEATURES",json.dumps(dict(frames=45,unique=unique,seconds=feature_s)),flush=True)
+          t=time.monotonic()
+          pc.match_sequential(db,sift_options=pc.SiftMatchingOptions(num_threads=2),matching_options=pc.SequentialMatchingOptions(overlap=15),device=pc.Device.cpu)
+          match_s=time.monotonic()-t
+          print("CVP_WORLD_MATCHED",match_s,flush=True)
+          t=time.monotonic()
+          recs=pc.incremental_mapping(db,str(frames),str(models),options=pc.IncrementalPipelineOptions(num_threads=2,min_model_size=4))
+          rows=[];best=None
+          for i,r in recs.items():
+              row=dict(model=i,registered=r.num_reg_images(),points3D=r.num_points3D(),mean_reprojection_px=r.compute_mean_reprojection_error())
+              rows.append(row)
+              if best is None or (row["registered"],-row["mean_reprojection_px"])>(best["registered"],-best["mean_reprojection_px"]):best=row
+          report=dict(scope="same source video, same 45 sampled frames and prior static mask; stronger sparse COLMAP configuration; no dense world or metric scale",source_sha256=hashlib.sha256(video).hexdigest(),frames=45,unique_frames=unique,baseline_best_registered=5,baseline_best_points=380,baseline_reprojection_px=.33647622758332196,features=4096,overlap=15,feature_s=feature_s,match_s=match_s,mapping_s=time.monotonic()-t,models=rows,best=best,production_green=False)
+          # Greater coverage is diagnostic; no independent visual promotion.
+          print("CVP_WORLD_RECEIPT",json.dumps(report),flush=True)
+          buf=io.BytesIO()
+          with zipfile.ZipFile(buf,"w",compression=zipfile.ZIP_DEFLATED) as z:
+              z.writestr("report.json",json.dumps(report))
+              if best is not None:
+                  r=recs[best["model"]];out=p/"best";out.mkdir();r.write(str(out));r.export_PLY(str(out/"points.ply"))
+                  for f in out.iterdir():z.write(f,f.name)
+          key=serialization.load_pem_public_key(cfg["result_public_key"].encode());k=AESGCM.generate_key(bit_length=256);nonce=os.urandom(12)
+          ct=AESGCM(k).encrypt(nonce,buf.getvalue(),os.environ["GITHUB_RUN_ID"].encode())
+          wrapped=key.encrypt(k,padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+          enc=lambda x:base64.b64encode(x).decode();data=enc(ct)
+          print("CVP_WORLD_HEADER",json.dumps(dict(key=enc(wrapped),nonce=enc(nonce),length=len(data),sha256=hashlib.sha256(ct).hexdigest())),flush=True)
+          for i in range(0,len(data),4000):print("CVP_WORLD_CHUNK",i//4000,data[i:i+4000],flush=True)
+          PY
+      - name: Cleanup private source
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/world" "$RUNNER_TEMP/gvp-private.zip" "$RUNNER_TEMP/gvp-private-config.json"
