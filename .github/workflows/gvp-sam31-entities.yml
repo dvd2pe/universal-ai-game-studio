@@ -1,0 +1,126 @@
+name: GVP SAM 3.1 real GTA entity detector
+on:
+  push:
+    branches: [qa/gvp-sam-recovery]
+    paths: ['.github/workflows/gvp-sam31-entities.yml']
+permissions:
+  contents: write
+jobs:
+  private-inference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      OMP_NUM_THREADS: "4"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Receive authorized private source using ephemeral encrypted handoff
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python -m pip -q install cryptography
+          python - <<'PY'
+          import base64, hashlib, json, os, time, urllib.request, urllib.parse, urllib.error
+          from pathlib import Path
+          from cryptography.hazmat.primitives import serialization,hashes
+          from cryptography.hazmat.primitives.asymmetric import rsa,padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          root=Path(os.environ["RUNNER_TEMP"]); rid=os.environ["GITHUB_RUN_ID"]; branch="qa/gvp-sam-recovery"
+          base="https://api.github.com/repos/"+os.environ["GITHUB_REPOSITORY"]+"/contents/qa/gvp-handoff/"+rid
+          headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"gvp-private-handoff"}
+          def api(url, data=None):
+              req=urllib.request.Request(url,headers=headers,data=None if data is None else json.dumps(data).encode(),method="GET" if data is None else "PUT")
+              with urllib.request.urlopen(req,timeout=15) as r: return json.load(r)
+          key=rsa.generate_private_key(public_exponent=65537,key_size=3072)
+          public=key.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo)
+          api(base+"-public.pem",{"message":"GVP ephemeral public key "+rid,"content":base64.b64encode(public).decode(),"branch":branch})
+          print("HANDOFF_PUBLIC_KEY_READY",flush=True)
+          deadline=time.monotonic()+210
+          while time.monotonic()<deadline:
+              try:
+                  d=api(base+"-envelope.json?ref="+urllib.parse.quote(branch,safe="")); e=json.loads(base64.b64decode(d["content"])); break
+              except urllib.error.HTTPError as ex:
+                  if ex.code!=404: raise SystemExit("HANDOFF_LOOKUP_FAILED")
+              time.sleep(2)
+          else: raise SystemExit("HANDOFF_EXPIRED")
+          try:
+              k=key.decrypt(base64.b64decode(e["key"]),padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+              payload=json.loads(AESGCM(k).decrypt(base64.b64decode(e["nonce"]),base64.b64decode(e["data"]),rid.encode()))
+              assert payload["run_id"]==rid and time.time()<payload["expires"]
+              u=urllib.parse.urlparse(payload["url"]); assert u.scheme=="https" and u.hostname.endswith(".oaiusercontent.com") and not u.username
+              with urllib.request.urlopen(urllib.request.Request(payload["url"],headers={"User-Agent":"gvp-private-source"}),timeout=45) as r:
+                  f=urllib.parse.urlparse(r.geturl()); assert f.scheme=="https" and f.hostname.endswith(".oaiusercontent.com")
+                  b=r.read(50_000_001)
+              assert len(b)<=50_000_000 and hashlib.sha256(b).hexdigest()==payload["sha256"]
+              (root/"gvp-private.zip").write_bytes(b)
+              del payload["url"]
+              (root/"gvp-private-config.json").write_text(json.dumps(payload))
+              print("PRIVATE_SOURCE_HASH_VERIFIED")
+          except Exception as e: raise SystemExit("PRIVATE_HANDOFF_REJECTED_"+type(e).__name__)
+          PY
+      - name: Install same qualified SAM 3.1 CPU detector
+        run: |
+          set -euo pipefail
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.10.0 torchvision==0.25.0
+          python -m pip install transformers==5.10.2 accelerate pillow
+      - name: Detect entities on two real private frames and return encrypted results
+        run: |
+          python - <<'PY'
+          import json,os,time,torch,io,zipfile,base64,hashlib
+          import numpy as np
+          from pathlib import Path
+          from PIL import Image
+          from transformers import Sam3Model,Sam3Processor
+          from cryptography.hazmat.primitives import hashes,serialization
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          root=Path(os.environ["RUNNER_TEMP"])
+          c=json.loads((root/"gvp-private-config.json").read_text())
+          torch.set_num_threads(4)
+          repo="unsloth/sam3.1";rev="6cfffd097f83c94fdedf56e8d09d4f89174b733e"
+          t=time.monotonic()
+          model=Sam3Model.from_pretrained(repo,revision=rev,dtype=torch.float32,use_safetensors=True,trust_remote_code=False).eval()
+          processor=Sam3Processor.from_pretrained(repo,revision=rev,trust_remote_code=False)
+          load=time.monotonic()-t
+          rows=[];buf=io.BytesIO()
+          allowed=("04-car-before-exit.png","04-after-exit.png")
+          with zipfile.ZipFile(root/"gvp-private.zip") as z, zipfile.ZipFile(buf,"w",compression=zipfile.ZIP_DEFLATED) as out:
+              for i,name in enumerate(allowed):
+                  blob=z.read(name)
+                  image=Image.open(io.BytesIO(blob)).convert("RGB")
+                  for prompt in ("person","car"):
+                      t=time.monotonic()
+                      inp=processor(images=image,text=prompt,return_tensors="pt")
+                      with torch.inference_mode(): output=model(**inp)
+                      result=processor.post_process_instance_segmentation(output,threshold=.5,mask_threshold=.5,target_sizes=inp["original_sizes"].tolist())[0]
+                      masks=result["masks"].cpu().numpy().astype(bool)
+                      scores=result["scores"].tolist()
+                      obs=[]
+                      for n,(m,s) in enumerate(zip(masks,scores)):
+                          if not m.any():continue
+                          ys,xs=np.where(m);file=f"{i}-{prompt}-{n}.png";b=io.BytesIO()
+                          Image.fromarray(m.astype(np.uint8)*255).save(b,format="PNG")
+                          out.writestr(file,b.getvalue())
+                          obs.append(dict(file=file,sha256=hashlib.sha256(b.getvalue()).hexdigest(),confidence=s,area=int(m.sum()),bbox=[int(xs.min()),int(ys.min()),int(xs.max()+1),int(ys.max()+1)]))
+                      rows.append(dict(frame=name,frame_sha256=hashlib.sha256(blob).hexdigest(),category=prompt,seconds=time.monotonic()-t,observations=obs))
+                      print("GVP_ENTITY_PROGRESS",len(rows),flush=True)
+              report=dict(scope="real private GTA stills; converted SAM3.1 image detector; no tracking or independent accuracy",model=repo,revision=rev,load_seconds=load,rows=rows,production_green=False)
+              out.writestr("report.json",json.dumps(report))
+          key=serialization.load_pem_public_key(c["result_public_key"].encode())
+          k=AESGCM.generate_key(bit_length=256);nonce=os.urandom(12)
+          ct=AESGCM(k).encrypt(nonce,buf.getvalue(),os.environ["GITHUB_RUN_ID"].encode())
+          wrapped=key.encrypt(k,padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+          enc=lambda x:base64.b64encode(x).decode()
+          data=enc(ct)
+          print("GVP_RESULT_HEADER",json.dumps(dict(key=enc(wrapped),nonce=enc(nonce),length=len(data),sha256=hashlib.sha256(ct).hexdigest())),flush=True)
+          for i in range(0,len(data),2000): print("GVP_RESULT_CHUNK",i//2000,data[i:i+2000],flush=True)
+          print("GVP_ENTITY_DONE",len(rows),flush=True)
+          assert len(rows)==4
+          PY
+      - name: Delete private input
+        if: always()
+        run: rm -f "$RUNNER_TEMP/gvp-private.zip" "$RUNNER_TEMP/gvp-private-config.json"
