@@ -107,8 +107,11 @@ jobs:
           for i,r in recs.items():
               row=dict(model=i,registered=r.num_reg_images(),points3D=r.num_points3D(),mean_reprojection_px=r.compute_mean_reprojection_error())
               rows.append(row)
-              if best is None or (row["registered"],-row["mean_reprojection_px"])>(best["registered"],-best["mean_reprojection_px"]):best=row
+              if row["points3D"]>=100 and (best is None or (row["registered"],row["points3D"],-row["mean_reprojection_px"])>(best["registered"],best["points3D"],-best["mean_reprojection_px"])):best=row
           report=dict(scope="same source video, same 45 sampled frames and prior static mask; stronger sparse COLMAP configuration; no dense world or metric scale",source_sha256=hashlib.sha256(video).hexdigest(),frames=45,unique_frames=unique,baseline_best_registered=5,baseline_best_points=380,baseline_reprojection_px=.33647622758332196,features=4096,overlap=15,feature_s=feature_s,match_s=match_s,mapping_s=time.monotonic()-t,models=rows,best=best,production_green=False)
+          # Coverage and point support must both improve; lower error is not enough.
+          report["selector"]={"minimum_points":100,"order":["registered","points3D","negative_reprojection_error"]}
+          report["baseline_dominance"]=best is not None and best["registered"]>=5 and best["points3D"]>=380 and best["mean_reprojection_px"]<=.33647622758332196
           # Greater coverage is diagnostic; no independent visual promotion.
           print("CVP_WORLD_RECEIPT",json.dumps(report),flush=True)
           buf=io.BytesIO()
