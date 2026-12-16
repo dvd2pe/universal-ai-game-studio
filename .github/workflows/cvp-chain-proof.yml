@@ -58,7 +58,10 @@ jobs:
                   time.sleep(2)
               assert p["status"]=="completed" and p["conclusion"]=="success"
               previous=load(gen-1);assert previous["run_id"]==parent and previous["root"]==root and previous["generation"]==gen-1 and previous["passed"] is True
-              assert p["head_sha"]==previous["workflow_sha"]==os.environ["GITHUB_SHA"]
+              assert p["head_sha"]==previous["workflow_sha"]
+              # Evidence commits move main; require the workflow source blob to be identical instead.
+              wf=f"repos/{repo}/contents/.github/workflows/cvp-chain-proof.yml"
+              assert api(wf+"?ref="+p["head_sha"])["sha"]==api(wf+"?ref="+os.environ["GITHUB_SHA"])["sha"]
               print("CVP_PREDECESSOR_VERIFIED",parent,sha(previous),flush=True)
           started=time.monotonic()
           sys.path.insert(0,str(Path("qa").resolve()))
