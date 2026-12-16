@@ -40,7 +40,7 @@ jobs:
           public=key.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo)
           api(base+"-public.pem",{"message":"GVP ephemeral public key "+rid,"content":base64.b64encode(public).decode(),"branch":branch})
           print("HANDOFF_PUBLIC_KEY_READY",flush=True)
-          deadline=time.monotonic()+210
+          deadline=time.monotonic()+240
           while time.monotonic()<deadline:
               try:
                   d=api(base+"-envelope.json?ref="+urllib.parse.quote(branch,safe="")); e=json.loads(base64.b64decode(d["content"])); break
@@ -60,7 +60,7 @@ jobs:
               (root/"gvp-private.zip").write_bytes(b)
               del payload["url"]
               (root/"gvp-private-config.json").write_text(json.dumps(payload))
-              print("PRIVATE_SOURCE_HASH_VERIFIED")
+              print("PRIVATE_SOURCE_HASH_VERIFIED",flush=True)
           except Exception as e: raise SystemExit("PRIVATE_HANDOFF_REJECTED_"+type(e).__name__)
           PY
       - name: Reconstruct same 45-frame static world reference using stronger COLMAP connectivity
