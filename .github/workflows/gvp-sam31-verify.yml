@@ -1,0 +1,45 @@
+name: GVP SAM 3.1 pinned checkpoint verification
+on:
+  push:
+    branches: [qa/gvp-sam-recovery]
+    paths: ['.github/workflows/gvp-sam31-verify.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: gvp-sam31-verify
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Fetch public licensed mirror and verify checkpoint
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          base=https://huggingface.co/cubert-gmbh/sam3.1/resolve/8f2b686
+          curl --fail --location --retry 1 --max-time 90 --silent --show-error "$base/LICENSE" -o SAM-LICENSE
+          echo "bec48f70bd37bf8280a9d1ebf01642d26086f6122ba735baa08fe03c5a6e7448  SAM-LICENSE" | sha256sum -c
+          curl --fail --location --retry 1 --max-time 90 --silent --show-error "$base/config.json" -o config.json
+          echo "4616385e4b21f2e5e22c875b65679185cbccfa95de42542b9166f7dc3d57160f  config.json" | sha256sum -c
+          curl --fail --location --retry 1 --max-time 420 --silent --show-error "$base/sam3.1_multiplex.pt" -o sam3.1_multiplex.pt
+          echo "0567debeec80ba4ac6369540c6c248025283cb3ff2b92827509e57e2b3541cb6  sam3.1_multiplex.pt" | sha256sum -c
+          echo "GVP_SAM31_WEIGHTS_VERIFIED bytes=$(stat -c %s sam3.1_multiplex.pt)"
+      - name: Verify pinned latest official builder source
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 1 --max-time 60 https://raw.githubusercontent.com/facebookresearch/sam3/a922b94a49a24e442a452361d1cc661bd969d2f4/sam3/model_builder.py -o model_builder.py
+          python3 - <<'PY'
+          import ast
+          tree=ast.parse(open("model_builder.py").read())
+          fn=next(x for x in tree.body if isinstance(x,ast.FunctionDef) and x.name=="build_sam3_multiplex_video_predictor")
+          assert "checkpoint_path" in {x.arg for x in fn.args.args+fn.args.kwonlyargs}
+          print("GVP_SAM31_BUILDER_API_VERIFIED")
+          print("GVP_SAM31_RECEIPT checkpoint_verified=true official_builder_verified=true actual_inference=false private_inputs=false gpu_started=false")
+          PY
+      - name: Remove downloaded weights
+        if: always()
+        run: rm -f "$RUNNER_TEMP/sam3.1_multiplex.pt" "$RUNNER_TEMP/SAM-LICENSE" "$RUNNER_TEMP/config.json" "$RUNNER_TEMP/model_builder.py"
