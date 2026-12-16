@@ -1,0 +1,33 @@
+name: GVP Modal read-only credit check
+on:
+  push:
+    branches: [qa/gvp-sam-recovery]
+    paths: ['.github/workflows/gvp-modal-credit-check.yml']
+permissions:
+  contents: read
+jobs:
+  billing:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Read current Modal billing; do not start GPU
+        run: |
+          set -euo pipefail
+          test -n "$MODAL_TOKEN_ID" && test -n "$MODAL_TOKEN_SECRET" || { echo MODAL_CREDENTIALS_UNAVAILABLE; exit 2; }
+          pip -q install modal==1.7.0
+          modal billing summary --for "this month" --json > "$RUNNER_TEMP/modal-billing.json"
+          python - <<'PY'
+          import json,decimal,os
+          d=json.load(open(os.path.join(os.environ['RUNNER_TEMP'],'modal-billing.json')))
+          b=decimal.Decimal(str(d['billed_cost'])); m=decimal.Decimal(str(d['metered_cost']))
+          print('ZERO_BILLED_COST',b==0)
+          print('BELOW_CONSERVATIVE_25_DOLLAR_METERED_THRESHOLD',0<=m<25)
+          print('NO_GPU_DISPATCH')
+          assert b==0 and 0<=m<25
+          PY
