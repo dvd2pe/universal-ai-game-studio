@@ -1,0 +1,17 @@
+name: CVP GLM plan contract CPU QA
+on:
+  push:
+    branches: [qa/gvp-sam-recovery]
+    paths: ['.github/workflows/cvp-glm-plan-gate.yml','qa/glm-plan-gate.py']
+permissions:
+  contents: read
+jobs:
+  contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python qa/glm-plan-gate.py
+      - run: sha256sum qa/glm-plan-gate.py
