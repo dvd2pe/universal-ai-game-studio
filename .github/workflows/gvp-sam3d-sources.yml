@@ -1,0 +1,39 @@
+name: GVP SAM 3D source integrity preflight
+on:
+  push:
+    branches: [qa/gvp-sam-recovery]
+    paths: ['.github/workflows/gvp-sam3d-sources.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Compare mirror and upstream LFS metadata without running weights
+        run: |
+          python3 - <<'PY'
+          import json,urllib.request,urllib.error,hashlib,concurrent.futures
+          pairs=[
+              ("objects","facebook/sam-3d-objects","2e73555018d2741ccd486e56c24fac41155a1dc6","datasolin/sam-3d-objects-mirror",["checkpoints/ss_generator.ckpt","checkpoints/ss_decoder.ckpt","checkpoints/slat_generator.ckpt","checkpoints/slat_decoder_mesh.ckpt"]),
+              ("body","facebook/sam-3d-body-dinov3","main","Blendcap/sam-3d-body",["model.ckpt","assets/mhr_model.pt"])
+          ]
+          def get(url):
+              with urllib.request.urlopen(url,timeout=25) as r: return json.load(r)
+          def metadata(repo,rev):
+              return get(f"https://huggingface.co/api/models/{repo}/revision/{rev}?blobs=true")
+          def check(item):
+              name,upstream,urev,mirror,files=item
+              try:
+                  a=metadata(upstream,urev);b=metadata(mirror,"main")
+                  aa={f["rfilename"]:f for f in a["siblings"]};bb={f["rfilename"]:f for f in b["siblings"]}
+                  rows=[]
+                  for p in files:
+                      x=aa.get(p,{});y=bb.get(p,{})
+                      hx=(x.get("lfs") or {}).get("sha256");hy=(y.get("lfs") or {}).get("sha256")
+                      rows.append(dict(file=p,upstream_sha256=hx,mirror_sha256=hy,bytes=y.get("size"),exact_lfs_metadata_match=bool(hx and hx==hy)))
+                  return dict(model=name,upstream=upstream,upstream_revision=a.get("sha"),mirror=mirror,mirror_revision=b.get("sha"),files=rows,all_metadata_match=all(x["exact_lfs_metadata_match"] for x in rows),weights_downloaded=False)
+              except Exception as e:return dict(model=name,error=type(e).__name__,all_metadata_match=False)
+          with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool: rows=list(pool.map(check,pairs))
+          print("GVP_SAM3D_SOURCE_RECEIPT",json.dumps(rows))
+          PY
