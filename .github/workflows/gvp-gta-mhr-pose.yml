@@ -52,7 +52,18 @@ jobs:
           c=json.loads(AESGCM(wrap).decrypt(base64.b64decode(e["nonce"]),base64.b64decode(e["data"]),rid.encode()))
           assert c["run_id"]==rid and time.time()<c["expires"]
           # Only ciphertext already emitted by the prior job is recovered.
-          raw=req(base+"/actions/jobs/153576408293/logs").decode()
+          # GitHub returns a signed storage URL; never forward its API token to storage.
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          try:
+              with urllib.request.build_opener(NoRedirect).open(urllib.request.Request(base+"/actions/jobs/153576408293/logs",headers=headers),timeout=30) as f:
+                  raw=f.read().decode()
+          except urllib.error.HTTPError as ex:
+              if ex.code not in (301,302,303,307,308):raise
+              location=ex.headers["Location"];u=urllib.parse.urlparse(location)
+              assert u.scheme=="https" and u.hostname and (u.hostname.endswith(".blob.core.windows.net") or u.hostname.endswith(".actions.githubusercontent.com") or u.hostname.endswith(".githubusercontent.com"))
+              with urllib.request.urlopen(urllib.request.Request(location,headers={"User-Agent":"gvp-pose-worker"}),timeout=30) as f:
+                  raw=f.read().decode()
           h=next(x for x in raw.splitlines() if "GVP_BODY_ENCRYPTED_HEADER {" in x)
           header=json.loads(h[h.index("{"):])
           chunks=sorted((int(a),b) for a,b in re.findall(r"GVP_BODY_ENCRYPTED_CHUNK (\d+) ([A-Za-z0-9+/=]+)\s*$",raw,re.M))
