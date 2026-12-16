@@ -103,12 +103,13 @@ jobs:
           ids={im.image_id:i for i,im in enumerate(ims)}
           assert len(ims)==45 and len(pts)==1795 and len(rec.cameras)==1
           cam=next(iter(rec.cameras.values()));intr=np.array(cam.params,dtype=float);assert len(intr)==4 and min(intr[:2])>0
-          cameras=np.array([np.r_[Rotation.from_matrix(im.cam_from_world().rotation.matrix()).as_rotvec(),im.cam_from_world().translation] for im in ims])
+          def value(v):return v() if callable(v) else v
+          cameras=np.array([np.r_[Rotation.from_matrix(value(value(im.cam_from_world).rotation.matrix)).as_rotvec(),value(im.cam_from_world).translation] for im in ims])
           points=np.array([p.xyz for _,p in pts]);colors=np.array([p.color for _,p in pts])
           ci=[];pi=[];uv=[]
           for j,im in enumerate(ims):
               for q in im.points2D:
-                  if q.has_point3D() and q.point3D_id in pids:
+                  if value(q.has_point3D) and q.point3D_id in pids:
                       ci.append(j);pi.append(pids[q.point3D_id]);uv.append(q.xy)
           ci=np.asarray(ci);pi=np.asarray(pi);uv=np.asarray(uv);N=len(ci)
           # Hold out at most one observation per track of >=3 views.
