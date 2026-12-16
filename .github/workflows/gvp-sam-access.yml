@@ -1,0 +1,35 @@
+name: GVP SAM official model access preflight
+on:
+  push:
+    branches: [qa/gvp-sam-recovery]
+    paths: ['.github/workflows/gvp-sam-access.yml']
+permissions:
+  contents: read
+jobs:
+  access:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      HF_TOKEN_ALT: ${{ secrets.HUGGINGFACE_TOKEN }}
+    steps:
+      - name: Check official model access without downloading weights or starting GPU
+        run: |
+          python3 - <<'PY'
+          import os,urllib.request,urllib.error,concurrent.futures,json
+          token=os.environ.get("HF_TOKEN") or os.environ.get("HF_TOKEN_ALT")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect)
+          models={"sam3.1":"facebook/sam3.1/resolve/main/sam3.1_multiplex.pt","sam3d_objects":"facebook/sam-3d-objects/resolve/main/checkpoints/pipeline.yaml","sam3d_body":"facebook/sam-3d-body-vith/resolve/main/model.ckpt"}
+          def probe(item):
+              name,path=item
+              headers={"Authorization":"Bearer "+token} if token else {}
+              try:
+                  with opener.open(urllib.request.Request("https://huggingface.co/"+path,headers=headers,method="HEAD"),timeout=20) as r: code=r.status
+              except urllib.error.HTTPError as e: code=e.code
+              except Exception: return name,{"accessible":False,"status":"network_error"}
+              return name,{"accessible":code in (200,302,307),"status":code}
+          with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool: results=dict(pool.map(probe,models.items()))
+          print("GVP_MODEL_ACCESS",json.dumps({"configured_hf_token":bool(token),"models":results,"gpu_started":False}))
+          PY
