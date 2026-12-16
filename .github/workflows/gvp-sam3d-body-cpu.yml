@@ -1,0 +1,90 @@
+name: GVP SAM 3D Body original weights CPU pilot
+on:
+  push:
+    branches: [qa/gvp-sam-recovery]
+    paths: ['.github/workflows/gvp-sam3d-body-cpu.yml']
+permissions:
+  contents: read
+jobs:
+  body:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+      MOMENTUM_ENABLED: "0"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore pinned official source and verified checkpoints
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 1 https://codeload.github.com/facebookresearch/sam-3d-body/tar.gz/b5c765a0d89d789985e186d396315e7590887b94 -o body.tar.gz
+          tar xzf body.tar.gz
+          mv sam-3d-body-b5c765a0d89d789985e186d396315e7590887b94 body
+          curl -fsSL --retry 1 https://codeload.github.com/facebookresearch/dinov3/tar.gz/6876159a11b4df116f30f667f8c9888617df0751 -o dino.tar.gz
+          tar xzf dino.tar.gz
+          mv dinov3-6876159a11b4df116f30f667f8c9888617df0751 dino
+          mkdir -p weights/assets
+          base=https://huggingface.co/Blendcap/sam-3d-body/resolve/fa738e386f37c7c00ed3befb46cf995f4ed3131c
+          curl -fsSL --retry 1 --max-time 240 "$base/model.ckpt" -o weights/model.ckpt
+          curl -fsSL --retry 1 --max-time 240 "$base/assets/mhr_model.pt" -o weights/assets/mhr_model.pt
+          curl -fsSL --retry 1 "$base/model_config.yaml" -o weights/model_config.yaml
+          curl -fsSL --retry 1 "$base/LICENSE" -o weights/LICENSE
+          echo "b5a2f9d305dd02626b967aa2e86021fba07065df66ce7a7e00ffb9664f150abf  weights/model.ckpt" | sha256sum -c
+          echo "352e271a6c42729c68554ceaea0c955e866970160c31e35506d782dc0f7377bc  weights/assets/mhr_model.pt" | sha256sum -c
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.10.0 torchvision==0.25.0
+          python -m pip install 'numpy<2' pytorch-lightning opencv-python-headless yacs scikit-image einops timm dill pandas rich hydra-core hydra-submitit-launcher hydra-colorlog pyrootutils webdataset chump networkx==3.2.1 roma joblib seaborn wandb appdirs appnope ffmpeg cython jsonlines pytest loguru optree fvcore pycocotools tensorboard huggingface_hub trimesh pyrender
+      - name: Apply minimal explicit CPU compatibility patch
+        run: |
+          cd "$RUNNER_TEMP/body"
+          python - <<'PY'
+          from pathlib import Path
+          import os,yaml
+          def replace(path,old,new):
+              p=Path(path);s=p.read_text();assert s.count(old)==1,(path,old);p.write_text(s.replace(old,new))
+          replace("sam_3d_body/sam_3d_body_estimator.py",'recursive_to(batch, "cuda")','recursive_to(batch, self.device)')
+          replace("sam_3d_body/models/meta_arch/sam3d_body.py",'.repeat(B, N, 1, 1, 1)\n            .cuda()', '.repeat(B, N, 1, 1, 1)\n            .to(batch["img"].device)')
+          replace("sam_3d_body/models/backbones/dinov3.py",'"facebookresearch/dinov3",','os.environ["GVP_DINO_LOCAL"],')
+          replace("sam_3d_body/models/backbones/dinov3.py",'source="github"','source="local"')
+          p=Path("sam_3d_body/models/backbones/dinov3.py");p.write_text("import os\n"+p.read_text())
+          p=Path(os.environ["RUNNER_TEMP"])/"weights/model_config.yaml";cfg=yaml.safe_load(p.read_text());cfg["TRAIN"]["USE_FP16"]=False;p.write_text(yaml.safe_dump(cfg))
+          print("GVP_BODY_PATCH: CPU device placement, FP32 config, pinned local DINO source; no weights changed")
+          PY
+      - name: Infer genuine human mesh on official public example
+        run: |
+          cd "$RUNNER_TEMP/body"
+          export GVP_DINO_LOCAL="$RUNNER_TEMP/dino"
+          python - <<'PY'
+          import os,json,time,numpy as np,torch,cv2,trimesh
+          from pathlib import Path
+          from sam_3d_body import load_sam_3d_body,SAM3DBodyEstimator
+          torch.set_num_threads(4)
+          root=Path(os.environ["RUNNER_TEMP"]);t=time.monotonic()
+          model,cfg=load_sam_3d_body(str(root/"weights/model.ckpt"),device="cpu",mhr_path=str(root/"weights/assets/mhr_model.pt"))
+          estimator=SAM3DBodyEstimator(model,cfg);load_s=time.monotonic()-t
+          img=cv2.cvtColor(cv2.imread("notebook/images/dancing.jpg"),cv2.COLOR_BGR2RGB)
+          raw=cv2.imread("notebook/images/dancing_mask.png",0)
+          assert raw is not None and raw.shape==img.shape[:2]
+          mask=raw>0;ys,xs=np.where(mask);assert len(xs)>0
+          bbox=np.array([[xs.min(),ys.min(),xs.max()+1,ys.max()+1]],dtype=np.float32)
+          t=time.monotonic()
+          outputs=estimator.process_one_image(img,bboxes=bbox,masks=mask[None],inference_type="body")
+          infer_s=time.monotonic()-t
+          assert len(outputs)==1
+          v=np.asarray(outputs[0]["pred_vertices"]);f=np.asarray(estimator.faces)
+          joints=np.asarray(outputs[0]["pred_joint_coords"])
+          assert v.shape[1]==3 and f.shape[1]==3 and np.isfinite(v).all() and np.isfinite(joints).all()
+          assert len(v)>1000 and f.min()>=0 and f.max()<len(v)
+          mesh=trimesh.Trimesh(vertices=v,faces=f,process=False)
+          blob=mesh.export(file_type="glb"); (root/"body.glb").write_bytes(blob)
+          check=trimesh.load(root/"body.glb",force="mesh",process=False)
+          assert len(check.vertices)==len(v) and len(check.faces)==len(f)
+          print("GVP_BODY_RECEIPT",json.dumps(dict(scope="official public example; original weights, CPU compatibility modifications; body decoder only",load_s=load_s,inference_s=infer_s,vertices=len(v),triangles=len(f),joints=len(joints),glb_bytes=len(blob),glb_roundtrip=True,watertight=bool(mesh.is_watertight),actual_inference=True,production_green=False)))
+          PY
+      - name: Cleanup
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/weights" "$RUNNER_TEMP/body.glb"
