@@ -1,0 +1,1 @@
+{"generation": 1, "gpu_dispatched": false, "parent": null, "passed": true, "previous_digest": null, "product_certified": false, "root": "49864814946", "run_id": "49864814946", "scope": "CPU_FIXTURE_NO_MODEL", "seconds": 0.06319041000000425, "tests": 10, "workflow_sha": "92e889c491e10e1d3b4778ee4e609bfadf158ade"}
