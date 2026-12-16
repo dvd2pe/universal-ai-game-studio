@@ -1,0 +1,224 @@
+name: CVP GTA bounded recursive neural pose worker
+on:
+  push:
+    branches: [qa/gvp-sam-recovery]
+    paths: ['.github/workflows/cvp-gta-recursive-neural.yml']
+permissions:
+  contents: write
+jobs:
+  body:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 17
+    env:
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+      MOMENTUM_ENABLED: "0"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Receive authorized private source using ephemeral encrypted handoff
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python -m pip -q install cryptography
+          python - <<'PY'
+          import base64, hashlib, json, os, time, urllib.request, urllib.parse, urllib.error
+          from pathlib import Path
+          from cryptography.hazmat.primitives import serialization,hashes
+          from cryptography.hazmat.primitives.asymmetric import rsa,padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          root=Path(os.environ["RUNNER_TEMP"]); rid=os.environ["GITHUB_RUN_ID"]; branch="qa/gvp-sam-recovery"
+          base="https://api.github.com/repos/"+os.environ["GITHUB_REPOSITORY"]+"/contents/qa/gvp-handoff/"+rid
+          headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"gvp-private-handoff"}
+          def api(url, data=None):
+              req=urllib.request.Request(url,headers=headers,data=None if data is None else json.dumps(data).encode(),method="GET" if data is None else "PUT")
+              with urllib.request.urlopen(req,timeout=15) as r: return json.load(r)
+          key=rsa.generate_private_key(public_exponent=65537,key_size=3072)
+          public=key.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo)
+          api(base+"-public.pem",{"message":"GVP ephemeral public key "+rid,"content":base64.b64encode(public).decode(),"branch":branch})
+          print("HANDOFF_PUBLIC_KEY_READY",flush=True)
+          deadline=time.monotonic()+210
+          while time.monotonic()<deadline:
+              try:
+                  d=api(base+"-envelope.json?ref="+urllib.parse.quote(branch,safe="")); e=json.loads(base64.b64decode(d["content"])); break
+              except urllib.error.HTTPError as ex:
+                  if ex.code!=404: raise SystemExit("HANDOFF_LOOKUP_FAILED")
+              time.sleep(2)
+          else: raise SystemExit("HANDOFF_EXPIRED")
+          try:
+              k=key.decrypt(base64.b64decode(e["key"]),padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+              payload=json.loads(AESGCM(k).decrypt(base64.b64decode(e["nonce"]),base64.b64decode(e["data"]),rid.encode()))
+              assert payload["run_id"]==rid and time.time()<payload["expires"]
+              u=urllib.parse.urlparse(payload["url"]); assert u.scheme=="https" and u.hostname.endswith(".oaiusercontent.com") and not u.username
+              with urllib.request.urlopen(urllib.request.Request(payload["url"],headers={"User-Agent":"gvp-private-source"}),timeout=45) as r:
+                  f=urllib.parse.urlparse(r.geturl()); assert f.scheme=="https" and f.hostname.endswith(".oaiusercontent.com")
+                  b=r.read(50_000_001)
+              assert len(b)<=50_000_000 and hashlib.sha256(b).hexdigest()==payload["sha256"]
+              (root/"gvp-private.zip").write_bytes(b)
+              del payload["url"]
+              (root/"gvp-private-config.json").write_text(json.dumps(payload))
+              print("PRIVATE_SOURCE_HASH_VERIFIED")
+          except Exception as e: raise SystemExit("PRIVATE_HANDOFF_REJECTED_"+type(e).__name__)
+          PY
+      - name: Restore pinned official source and verified checkpoints
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 1 https://codeload.github.com/facebookresearch/sam-3d-body/tar.gz/b5c765a0d89d789985e186d396315e7590887b94 -o body.tar.gz
+          tar xzf body.tar.gz
+          mv sam-3d-body-b5c765a0d89d789985e186d396315e7590887b94 body
+          curl -fsSL --retry 1 https://codeload.github.com/facebookresearch/dinov3/tar.gz/6876159a11b4df116f30f667f8c9888617df0751 -o dino.tar.gz
+          tar xzf dino.tar.gz
+          mv dinov3-6876159a11b4df116f30f667f8c9888617df0751 dino
+          mkdir -p weights/assets
+          base=https://huggingface.co/Blendcap/sam-3d-body/resolve/fa738e386f37c7c00ed3befb46cf995f4ed3131c
+          curl -fsSL --retry 1 --max-time 240 "$base/model.ckpt" -o weights/model.ckpt
+          curl -fsSL --retry 1 --max-time 240 "$base/assets/mhr_model.pt" -o weights/assets/mhr_model.pt
+          curl -fsSL --retry 1 "$base/model_config.yaml" -o weights/model_config.yaml
+          curl -fsSL --retry 1 "$base/LICENSE" -o weights/LICENSE
+          echo "b5a2f9d305dd02626b967aa2e86021fba07065df66ce7a7e00ffb9664f150abf  weights/model.ckpt" | sha256sum -c
+          echo "352e271a6c42729c68554ceaea0c955e866970160c31e35506d782dc0f7377bc  weights/assets/mhr_model.pt" | sha256sum -c
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.10.0 torchvision==0.25.0
+          python -m pip install 'numpy<2' pytorch-lightning opencv-python-headless yacs scikit-image einops timm dill pandas rich hydra-core hydra-submitit-launcher hydra-colorlog pyrootutils webdataset chump networkx==3.2.1 roma joblib seaborn wandb appdirs appnope ffmpeg cython jsonlines pytest loguru optree fvcore pycocotools tensorboard huggingface_hub trimesh pyrender
+      - name: Apply minimal explicit CPU compatibility patch
+        run: |
+          cd "$RUNNER_TEMP/body"
+          python - <<'PY'
+          from pathlib import Path
+          import os,yaml
+          def replace(path,old,new):
+              p=Path(path);s=p.read_text();assert s.count(old)==1,(path,old);p.write_text(s.replace(old,new))
+          replace("sam_3d_body/sam_3d_body_estimator.py",'recursive_to(batch, "cuda")','recursive_to(batch, self.device)')
+          replace("sam_3d_body/models/meta_arch/sam3d_body.py",'.repeat(B, N, 1, 1, 1)\n            .cuda()', '.repeat(B, N, 1, 1, 1)\n            .to(batch["img"].device)')
+          replace("sam_3d_body/models/backbones/dinov3.py",'"facebookresearch/dinov3",','os.environ["GVP_DINO_LOCAL"],')
+          replace("sam_3d_body/models/backbones/dinov3.py",'source="github"','source="local"')
+          p=Path("sam_3d_body/models/backbones/dinov3.py");p.write_text("import os\n"+p.read_text())
+          p=Path(os.environ["RUNNER_TEMP"])/"weights/model_config.yaml";cfg=yaml.safe_load(p.read_text());cfg["TRAIN"]["USE_FP16"]=False;p.write_text(yaml.safe_dump(cfg))
+          print("GVP_BODY_PATCH: CPU device placement, FP32 config, pinned local DINO source; no weights changed")
+          PY
+      - name: Run recursive actual GTA detector and body cycles with checkpoint guards
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/body"
+          export GVP_DINO_LOCAL="$RUNNER_TEMP/dino"
+          pip install transformers==5.10.2 accelerate
+          python - <<'PY'
+          import os,json,time,numpy as np,torch,cv2,zipfile,io,base64,hashlib,gc
+          from pathlib import Path
+          from PIL import Image
+          from transformers import Sam3Model,Sam3Processor
+          from sam_3d_body import load_sam_3d_body,SAM3DBodyEstimator
+          from cryptography.hazmat.primitives import hashes,serialization
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          root=Path(os.environ["RUNNER_TEMP"]);c=json.loads((root/"gvp-private-config.json").read_text())
+          torch.set_num_threads(4)
+          with zipfile.ZipFile(root/"gvp-private.zip") as z:
+              video=next(n for n in z.namelist() if n.endswith(".webm"))
+              blob=z.read(video);assert hashlib.sha256(blob).hexdigest()=="a2505c30c45126a1d6d35b54e9691d65261641b880e844f2dbcd5748b8e17d39"
+              (root/"video.webm").write_bytes(blob)
+          cap=cv2.VideoCapture(str(root/"video.webm"));fps=cap.get(cv2.CAP_PROP_FPS);count=int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+          assert fps==25 and count>=6800
+          # Consecutive decoding, not random seeking. Fixed gameplay window chosen before scores.
+          cap.set(cv2.CAP_PROP_POS_FRAMES,6000)
+          frames=[];seen=set();prev=None
+          for i in range(6000,6201):
+              ok,bgr=cap.read();assert ok
+              roi=bgr[236:496,428:532];digest=hashlib.sha256(roi.tobytes()).hexdigest()
+              gray=cv2.cvtColor(roi,cv2.COLOR_BGR2GRAY)
+              if i%4==0 and digest not in seen and (prev is None or float(cv2.absdiff(gray,prev).mean())>=1.0):
+                  frames.append((i,cv2.cvtColor(bgr,cv2.COLOR_BGR2RGB),digest));seen.add(digest);prev=gray
+          cap.release()
+          assert len(frames)>=6
+          # Chronological six distinct observations; no score-driven frame selection.
+          frames=frames[:6]
+          print("CVP_SOURCE_UNIQUE",json.dumps([dict(frame=i,sha=h) for i,_,h in frames]),flush=True)
+          repo="unsloth/sam3.1";rev="6cfffd097f83c94fdedf56e8d09d4f89174b733e"
+          start=time.monotonic();det=Sam3Model.from_pretrained(repo,revision=rev,dtype=torch.float32,use_safetensors=True,trust_remote_code=False).eval()
+          proc=Sam3Processor.from_pretrained(repo,revision=rev,trust_remote_code=False)
+          model,cfg=load_sam_3d_body(str(root/"weights/model.ckpt"),device="cpu",mhr_path=str(root/"weights/assets/mhr_model.pt"))
+          estimator=SAM3DBodyEstimator(model,cfg);setup_s=time.monotonic()-start
+          rows=[];best={};masks={};poses={};shapes={};cycles=[];images={};budget=420
+          def attempt(index,img,mask,pad):
+              t=time.monotonic();ys,xs=np.where(mask);h,w=mask.shape
+              x0,y0,x1,y1=xs.min(),ys.min(),xs.max()+1,ys.max()+1
+              dx=(x1-x0)*pad;dy=(y1-y0)*pad
+              bbox=np.array([[max(0,x0-dx),max(0,y0-dy),min(w,x1+dx),min(h,y1+dy)]],dtype=np.float32)
+              out=estimator.process_one_image(img,bboxes=bbox,masks=mask[None],inference_type="body");assert len(out)==1
+              o=out[0];v=np.asarray(o["pred_vertices"]);f=np.asarray(estimator.faces);assert v.shape==(18439,3) and np.isfinite(v).all()
+              xyz=v+np.asarray(o["pred_cam_t"]).reshape(3);focal=float(np.asarray(o["focal_length"]).reshape(-1)[0])
+              pix=xyz[:,:2]/np.maximum(xyz[:,2:3],1e-5)*focal+np.array([w/2,h/2])
+              raster=np.zeros((h,w),np.uint8)
+              for tri in f:
+                  if (xyz[tri,2]>1e-5).all() and np.isfinite(pix[tri]).all():cv2.fillConvexPoly(raster,np.clip(np.round(pix[tri]),-10000,10000).astype(np.int32),1)
+              sil=raster.astype(bool)
+              def iou(a,b):return float((a&b).sum()/max(1,(a|b).sum()))
+              bands=np.linspace(y0,y1,5,dtype=int)
+              region=[iou(sil[a:b],mask[a:b]) for a,b in zip(bands[:-1],bands[1:])]
+              p=np.asarray(o["mhr_model_params"]).reshape(-1);s=np.asarray(o["shape_params"]).reshape(-1)
+              assert p.shape==(204,) and s.shape==(45,) and np.isfinite(p).all() and np.isfinite(s).all()
+              return dict(frame=index,pad=pad,iou=iou(sil,mask),regions=region,body_s=time.monotonic()-t),p,s,raster
+          for cycle in range(3):
+              t=time.monotonic()
+              if time.monotonic()-start>budget-55:break
+              if cycle==0:
+                  todo=frames[:3]
+              elif cycle==1:
+                  todo=[(i,images[i],None) for i in sorted(best,key=lambda i:min(best[i]["regions"])) if best[i]["iou"]<.95]
+              else:
+                  todo=frames[3:]
+              for index,img,_ in todo:
+                  if time.monotonic()-start>budget-50:break
+                  if index not in masks:
+                      dt=time.monotonic();inp=proc(images=Image.fromarray(img),text="person",return_tensors="pt")
+                      with torch.inference_mode(): pred=det(**inp)
+                      out=proc.post_process_instance_segmentation(pred,threshold=.5,mask_threshold=.5,target_sizes=inp["original_sizes"].tolist())[0]
+                      cand=[]
+                      for m,s in zip(out["masks"].cpu().numpy().astype(bool),out["scores"].tolist()):
+                          ys,xs=np.where(m)
+                          if len(xs)>200 and .30*img.shape[1]<xs.mean()<.70*img.shape[1] and .32*img.shape[0]<ys.mean()<.95*img.shape[0]:cand.append((float(s),m))
+                      if not cand:
+                          rows.append(dict(frame=index,rejected="no central detection"));continue
+                      conf,mask=max(cand,key=lambda x:x[0]);masks[index]=mask;images[index]=img
+                      print("CVP_DETECT",json.dumps(dict(frame=index,confidence=conf,seconds=time.monotonic()-dt)),flush=True)
+                  mask=masks[index];pad=.12 if cycle==1 else 0
+                  row,p,s,raster=attempt(index,img,mask,pad)
+                  prior=best.get(index)
+                  promote=prior is None or (row["iou"]>prior["iou"] and all(a>=b-1e-9 for a,b in zip(row["regions"],prior["regions"])))
+                  row["accepted"]=promote;rows.append(row)
+                  if promote:
+                      best[index]=row;poses[index]=p;shapes[index]=s
+                      path=root/f"best-{index}.npz";tmp=path.with_suffix(".tmp")
+                      with tmp.open("wb") as fd:np.savez_compressed(fd,pose=p,shape=s,raster=raster)
+                      os.replace(tmp,path)
+                  print("CVP_CANDIDATE",json.dumps(row),flush=True)
+              elapsed=time.monotonic()-t;cycles.append(dict(cycle=cycle,elapsed_s=elapsed,observations=len(best),next_cycle=cycle+1 if cycle<2 else None))
+              print("CVP_CYCLE",json.dumps(cycles[-1]),flush=True)
+              if len(best)==6 and all(x["iou"]>=.95 and min(x["regions"])>=.95 for x in best.values()):break
+          assert best
+          ids=sorted(best);pp=np.stack([poses[i] for i in ids]);ss=np.stack([shapes[i] for i in ids])
+          report=dict(scope="bounded in-job autonomous cycles on real GTA idle gameplay; image detector and original SAM3D Body; not native animation or complete game",source_fps=fps,setup_s=setup_s,elapsed_s=time.monotonic()-start,cycles=cycles,rows=rows,best=list(best.values()),distinct_source_frames=len(ids),pose_delta_l2=np.linalg.norm(np.diff(pp,axis=0),axis=1).tolist(),shape_delta_l2=np.linalg.norm(np.diff(ss,axis=0),axis=1).tolist(),production_green=False,full_game_eta_s=None,stop_reason="bounded capacity or exhausted candidates; not all-green")
+          print("CVP_RECURSIVE_RECEIPT",json.dumps(report),flush=True)
+          buf=io.BytesIO()
+          with zipfile.ZipFile(buf,"w",compression=zipfile.ZIP_DEFLATED) as z:
+              z.writestr("report.json",json.dumps(report))
+              tmp=io.BytesIO();np.savez_compressed(tmp,model_parameters=pp,identity_coeffs=ss,frame_indices=np.array(ids),fps=fps);z.writestr("motion.npz",tmp.getvalue())
+              for index in ids:
+                  mask=masks[index];ys,xs=np.where(mask);h,w=mask.shape
+                  box=(max(0,int(xs.min())-8),max(0,int(ys.min())-8),min(w,int(xs.max())+9),min(h,int(ys.max())+9))
+                  with np.load(root/f"best-{index}.npz") as f:raster=f["raster"]
+                  for label,im in [("original",Image.fromarray(images[index])),("projection",Image.fromarray(raster*255))]:
+                      tmp=io.BytesIO();im.crop(box).save(tmp,format="PNG");z.writestr(f"{index}-{label}.png",tmp.getvalue())
+          pub=serialization.load_pem_public_key(c["result_public_key"].encode());k=AESGCM.generate_key(bit_length=256);nonce=os.urandom(12)
+          ct=AESGCM(k).encrypt(nonce,buf.getvalue(),os.environ["GITHUB_RUN_ID"].encode())
+          wrapped=pub.encrypt(k,padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+          enc=lambda x:base64.b64encode(x).decode();data=enc(ct)
+          print("CVP_RECURSIVE_HEADER",json.dumps(dict(key=enc(wrapped),nonce=enc(nonce),length=len(data),sha256=hashlib.sha256(ct).hexdigest())),flush=True)
+          for i in range(0,len(data),4000):print("CVP_RECURSIVE_CHUNK",i//4000,data[i:i+4000],flush=True)
+          PY
+      - name: Cleanup private assets
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/weights" "$RUNNER_TEMP/gvp-private.zip" "$RUNNER_TEMP/gvp-private-config.json" "$RUNNER_TEMP/video.webm" "$RUNNER_TEMP"/best-*.npz
