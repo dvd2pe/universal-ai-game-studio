@@ -1,0 +1,65 @@
+name: GVP SAM 3D original checkpoint verification
+on:
+  push:
+    branches: [qa/gvp-sam-recovery]
+    paths: ['.github/workflows/gvp-sam3d-verify.yml']
+permissions:
+  contents: read
+jobs:
+  objects:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Verify published mesh-only mirror, one file at a time
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          base=https://huggingface.co/datasolin/sam-3d-objects-mirror/resolve/7410fe8
+          curl -fsSL --retry 1 --max-time 60 "$base/LICENSE" -o SAM-LICENSE
+          test -s SAM-LICENSE
+          while read -r hash file; do
+            curl -fsSL --retry 1 --max-time 240 "$base/checkpoints/$file" -o checkpoint.tmp
+            echo "$hash  checkpoint.tmp" | sha256sum -c
+            echo "GVP_SAM3D_OBJECTS_VERIFIED $file $(stat -c %s checkpoint.tmp) $hash"
+            rm checkpoint.tmp
+          done <<'EOF'
+          53c3d226b21df85c0bb3d16e6e4fa63abde0d6167525765eb929d02bfa9d358c pipeline.yaml
+          3c265448bca7c057f94e3ef56adea3a895a10bcd9f15f992a41dd03fa35412cd ss_generator.yaml
+          225f40479e4cff4f39d6fa14c55be3abad1475bf55b61af3bec1e19ed2f6c146 ss_generator.ckpt
+          baacff269b664f84f7aa1896ebd66128065f6568cdb88d419d5c3d2ccb4193ae ss_decoder.yaml
+          6dac1cd7b7fda5a38e0614fadae441f1794f80e39ea2981f1ac8aff0a7e99340 ss_decoder.ckpt
+          53029fadff6fe34a0344381a16d64d65d0567d603484952712e8969319559c4e slat_generator.yaml
+          91529bde8e7daa12d09618a66c319e3a5a6398db6b23b958cedcb1c3f28faabb slat_generator.ckpt
+          8f46952764aa985c50109a56f0b4f07625cdb06457aaded74957d26f3520c69e slat_decoder_mesh.yaml
+          85907b37b67d8ce5b099a96629bdcfbd873eb407dee6b3aa9a75deb15038db33 slat_decoder_mesh.ckpt
+          EOF
+          echo GVP_SAM3D_OBJECTS_MIRROR_HASHES_PASS
+      - name: Cleanup
+        if: always()
+        run: rm -f "$RUNNER_TEMP/checkpoint.tmp" "$RUNNER_TEMP/SAM-LICENSE"
+  body:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Verify published DINOv3 body and rig checkpoints
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          base=https://huggingface.co/Blendcap/sam-3d-body/resolve/fa738e3
+          curl -fsSL --retry 1 --max-time 60 "$base/LICENSE" -o SAM-LICENSE
+          test -s SAM-LICENSE
+          curl -fsSL --retry 1 --max-time 60 "$base/model_config.yaml" -o model_config.yaml
+          test -s model_config.yaml
+          while read -r hash file; do
+            curl -fsSL --retry 1 --max-time 240 "$base/$file" -o checkpoint.tmp
+            echo "$hash  checkpoint.tmp" | sha256sum -c
+            echo "GVP_SAM3D_BODY_VERIFIED $file $(stat -c %s checkpoint.tmp) $hash"
+            rm checkpoint.tmp
+          done <<'EOF'
+          b5a2f9d305dd02626b967aa2e86021fba07065df66ce7a7e00ffb9664f150abf model.ckpt
+          352e271a6c42729c68554ceaea0c955e866970160c31e35506d782dc0f7377bc assets/mhr_model.pt
+          EOF
+          echo GVP_SAM3D_BODY_MIRROR_HASHES_PASS
+      - name: Cleanup
+        if: always()
+        run: rm -f "$RUNNER_TEMP/checkpoint.tmp" "$RUNNER_TEMP/SAM-LICENSE" "$RUNNER_TEMP/model_config.yaml"
