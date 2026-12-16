@@ -1,0 +1,96 @@
+name: GVP original MHR rig to Godot
+on:
+  push:
+    branches: [qa/gvp-sam-recovery]
+    paths: ['.github/workflows/gvp-mhr-godot.yml']
+permissions:
+  contents: read
+jobs:
+  rig:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Recover official MHR rig exporter and assets
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          pip install --index-url https://download.pytorch.org/whl/cpu torch==2.10.0
+          pip install 'mhr[momentum]==1.2.2' numpy
+          curl -fsSL --retry 1 https://github.com/facebookresearch/MHR/releases/download/v1.2.2/assets.zip -o mhr-assets.zip
+          echo "e4f4f205cd87c0fa106577ba1de4fc763e4eb197c924461d2ef7e6944e9d6b94  mhr-assets.zip" | sha256sum -c
+          unzip -q mhr-assets.zip
+          curl -fsSL https://raw.githubusercontent.com/facebookresearch/MHR/eaa6b64da221e15cded4d0141bd85870beb5969d/tools/mhr_export/export_gltf.py -o export_gltf.py
+      - name: Export original 127-joint skeleton and test synthetic motion
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          python - <<'PY'
+          import numpy as np
+          x=np.zeros((3,204),np.float32);x[1,0]=1.0;x[2,0]=2.0
+          np.savez("test-motion.npz",model_parameters=x,identity_coeffs=np.zeros(45,np.float32))
+          PY
+          python export_gltf.py --assets "$RUNNER_TEMP/assets" --lod 1 --input test-motion.npz --output rig.glb
+          python - <<'PY'
+          import json,struct
+          b=open("rig.glb","rb").read()
+          assert b[:4]==b"glTF"
+          size,tag=struct.unpack_from("<I4s",b,12);assert tag==b"JSON"
+          g=json.loads(b[20:20+size])
+          assert g.get("skins") and g.get("animations")
+          bones=max(len(s["joints"]) for s in g["skins"])
+          assert bones==127
+          assert any("JOINTS_0" in p["attributes"] and "WEIGHTS_0" in p["attributes"] for m in g["meshes"] for p in m["primitives"])
+          print("GVP_MHR_EXPORT",json.dumps(dict(joints=bones,skins=len(g["skins"]),animations=len(g["animations"]),bytes=len(b),synthetic_motion=True,production_green=False)))
+          PY
+      - name: Recover pinned Godot runtime
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 1 https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip -o godot.zip
+          echo "02ec53d1cc7dbb9cc6355393c61b9ab43d1244751a124f10248a4802830788cd  godot.zip" | sha256sum -c
+          unzip -q godot.zip
+      - name: Execute native Godot import and inspect skeleton and animation
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p rigqa
+          cp rig.glb rigqa/
+          printf 'config_version=5\n[application]\nconfig/name="MHRQA"\n[rendering]\nrenderer/rendering_method="gl_compatibility"\n' > rigqa/project.godot
+          cat > rigqa/test.gd <<'GD'
+          extends SceneTree
+          var bones = 0
+          var skins = 0
+          var animations = 0
+          func scan(n: Node):
+              if n is Skeleton3D:
+                  bones = maxi(bones, n.get_bone_count())
+              if n is MeshInstance3D and n.skin != null:
+                  skins += 1
+              if n is AnimationPlayer:
+                  animations += n.get_animation_list().size()
+              for c in n.get_children():
+                  scan(c)
+          func _initialize():
+              var doc = GLTFDocument.new()
+              var state = GLTFState.new()
+              var err = doc.append_from_file("res://rig.glb", state)
+              if err != OK:
+                  quit(2)
+                  return
+              var node = doc.generate_scene(state)
+              if node == null:
+                  quit(3)
+                  return
+              root.add_child.call_deferred(node)
+              scan(node)
+              print("GVP_MHR_GODOT_RECEIPT ", JSON.stringify({"bones":bones,"skinned_meshes":skins,"animations":animations,"native_import":true,"synthetic_motion":true,"gta":false}))
+              node.queue_free()
+              quit(0 if bones == 127 and skins > 0 and animations > 0 else 4)
+          GD
+          ./Godot_v4.5.1-stable_linux.x86_64 --headless --path rigqa --script test.gd
