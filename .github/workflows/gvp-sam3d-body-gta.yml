@@ -1,0 +1,162 @@
+name: GVP SAM 3D Body GTA neural reconstruction
+on:
+  push:
+    branches: [qa/gvp-sam-recovery]
+    paths: ['.github/workflows/gvp-sam3d-body-gta.yml']
+permissions:
+  contents: write
+jobs:
+  body:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    env:
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+      MOMENTUM_ENABLED: "0"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Receive authorized private source using ephemeral encrypted handoff
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python -m pip -q install cryptography
+          python - <<'PY'
+          import base64, hashlib, json, os, time, urllib.request, urllib.parse, urllib.error
+          from pathlib import Path
+          from cryptography.hazmat.primitives import serialization,hashes
+          from cryptography.hazmat.primitives.asymmetric import rsa,padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          root=Path(os.environ["RUNNER_TEMP"]); rid=os.environ["GITHUB_RUN_ID"]; branch="qa/gvp-sam-recovery"
+          base="https://api.github.com/repos/"+os.environ["GITHUB_REPOSITORY"]+"/contents/qa/gvp-handoff/"+rid
+          headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"gvp-private-handoff"}
+          def api(url, data=None):
+              req=urllib.request.Request(url,headers=headers,data=None if data is None else json.dumps(data).encode(),method="GET" if data is None else "PUT")
+              with urllib.request.urlopen(req,timeout=15) as r: return json.load(r)
+          key=rsa.generate_private_key(public_exponent=65537,key_size=3072)
+          public=key.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo)
+          api(base+"-public.pem",{"message":"GVP ephemeral public key "+rid,"content":base64.b64encode(public).decode(),"branch":branch})
+          print("HANDOFF_PUBLIC_KEY_READY",flush=True)
+          deadline=time.monotonic()+210
+          while time.monotonic()<deadline:
+              try:
+                  d=api(base+"-envelope.json?ref="+urllib.parse.quote(branch,safe="")); e=json.loads(base64.b64decode(d["content"])); break
+              except urllib.error.HTTPError as ex:
+                  if ex.code!=404: raise SystemExit("HANDOFF_LOOKUP_FAILED")
+              time.sleep(2)
+          else: raise SystemExit("HANDOFF_EXPIRED")
+          try:
+              k=key.decrypt(base64.b64decode(e["key"]),padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+              payload=json.loads(AESGCM(k).decrypt(base64.b64decode(e["nonce"]),base64.b64decode(e["data"]),rid.encode()))
+              assert payload["run_id"]==rid and time.time()<payload["expires"]
+              u=urllib.parse.urlparse(payload["url"]); assert u.scheme=="https" and u.hostname.endswith(".oaiusercontent.com") and not u.username
+              with urllib.request.urlopen(urllib.request.Request(payload["url"],headers={"User-Agent":"gvp-private-source"}),timeout=45) as r:
+                  f=urllib.parse.urlparse(r.geturl()); assert f.scheme=="https" and f.hostname.endswith(".oaiusercontent.com")
+                  b=r.read(50_000_001)
+              assert len(b)<=50_000_000 and hashlib.sha256(b).hexdigest()==payload["sha256"]
+              (root/"gvp-private.zip").write_bytes(b)
+              del payload["url"]
+              (root/"gvp-private-config.json").write_text(json.dumps(payload))
+              print("PRIVATE_SOURCE_HASH_VERIFIED")
+          except Exception as e: raise SystemExit("PRIVATE_HANDOFF_REJECTED_"+type(e).__name__)
+          PY
+      - name: Restore pinned official source and verified checkpoints
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 1 https://codeload.github.com/facebookresearch/sam-3d-body/tar.gz/b5c765a0d89d789985e186d396315e7590887b94 -o body.tar.gz
+          tar xzf body.tar.gz
+          mv sam-3d-body-b5c765a0d89d789985e186d396315e7590887b94 body
+          curl -fsSL --retry 1 https://codeload.github.com/facebookresearch/dinov3/tar.gz/6876159a11b4df116f30f667f8c9888617df0751 -o dino.tar.gz
+          tar xzf dino.tar.gz
+          mv dinov3-6876159a11b4df116f30f667f8c9888617df0751 dino
+          mkdir -p weights/assets
+          base=https://huggingface.co/Blendcap/sam-3d-body/resolve/fa738e386f37c7c00ed3befb46cf995f4ed3131c
+          curl -fsSL --retry 1 --max-time 240 "$base/model.ckpt" -o weights/model.ckpt
+          curl -fsSL --retry 1 --max-time 240 "$base/assets/mhr_model.pt" -o weights/assets/mhr_model.pt
+          curl -fsSL --retry 1 "$base/model_config.yaml" -o weights/model_config.yaml
+          curl -fsSL --retry 1 "$base/LICENSE" -o weights/LICENSE
+          echo "b5a2f9d305dd02626b967aa2e86021fba07065df66ce7a7e00ffb9664f150abf  weights/model.ckpt" | sha256sum -c
+          echo "352e271a6c42729c68554ceaea0c955e866970160c31e35506d782dc0f7377bc  weights/assets/mhr_model.pt" | sha256sum -c
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.10.0 torchvision==0.25.0
+          python -m pip install 'numpy<2' pytorch-lightning opencv-python-headless yacs scikit-image einops timm dill pandas rich hydra-core hydra-submitit-launcher hydra-colorlog pyrootutils webdataset chump networkx==3.2.1 roma joblib seaborn wandb appdirs appnope ffmpeg cython jsonlines pytest loguru optree fvcore pycocotools tensorboard huggingface_hub trimesh pyrender
+      - name: Apply minimal explicit CPU compatibility patch
+        run: |
+          cd "$RUNNER_TEMP/body"
+          python - <<'PY'
+          from pathlib import Path
+          import os,yaml
+          def replace(path,old,new):
+              p=Path(path);s=p.read_text();assert s.count(old)==1,(path,old);p.write_text(s.replace(old,new))
+          replace("sam_3d_body/sam_3d_body_estimator.py",'recursive_to(batch, "cuda")','recursive_to(batch, self.device)')
+          replace("sam_3d_body/models/meta_arch/sam3d_body.py",'.repeat(B, N, 1, 1, 1)\n            .cuda()', '.repeat(B, N, 1, 1, 1)\n            .to(batch["img"].device)')
+          replace("sam_3d_body/models/backbones/dinov3.py",'"facebookresearch/dinov3",','os.environ["GVP_DINO_LOCAL"],')
+          replace("sam_3d_body/models/backbones/dinov3.py",'source="github"','source="local"')
+          p=Path("sam_3d_body/models/backbones/dinov3.py");p.write_text("import os\n"+p.read_text())
+          p=Path(os.environ["RUNNER_TEMP"])/"weights/model_config.yaml";cfg=yaml.safe_load(p.read_text());cfg["TRAIN"]["USE_FP16"]=False;p.write_text(yaml.safe_dump(cfg))
+          print("GVP_BODY_PATCH: CPU device placement, FP32 config, pinned local DINO source; no weights changed")
+          PY
+      - name: Reconstruct real GTA person from SAM3.1 mask and measure reprojection
+        run: |
+          cd "$RUNNER_TEMP/body"
+          export GVP_DINO_LOCAL="$RUNNER_TEMP/dino"
+          python - <<'PY'
+          import os,json,time,numpy as np,torch,cv2,trimesh,zipfile,io,base64,hashlib
+          from pathlib import Path
+          from sam_3d_body import load_sam_3d_body,SAM3DBodyEstimator
+          from cryptography.hazmat.primitives import hashes,serialization
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          root=Path(os.environ["RUNNER_TEMP"]);c=json.loads((root/"gvp-private-config.json").read_text())
+          torch.set_num_threads(4)
+          assert c["frame"]=="04-after-exit.png"
+          with zipfile.ZipFile(root/"gvp-private.zip") as z:blob=z.read(c["frame"])
+          assert hashlib.sha256(blob).hexdigest()==c["frame_sha256"]
+          img=cv2.cvtColor(cv2.imdecode(np.frombuffer(blob,np.uint8),cv2.IMREAD_COLOR),cv2.COLOR_BGR2RGB)
+          mb=base64.b64decode(c["mask_png"]);assert hashlib.sha256(mb).hexdigest()==c["mask_sha256"]
+          mask=cv2.imdecode(np.frombuffer(mb,np.uint8),cv2.IMREAD_GRAYSCALE)>0
+          assert mask.shape==img.shape[:2]
+          ys,xs=np.where(mask);bbox=np.array([[xs.min(),ys.min(),xs.max()+1,ys.max()+1]],dtype=np.float32)
+          t=time.monotonic()
+          model,cfg=load_sam_3d_body(str(root/"weights/model.ckpt"),device="cpu",mhr_path=str(root/"weights/assets/mhr_model.pt"))
+          estimator=SAM3DBodyEstimator(model,cfg);load_s=time.monotonic()-t
+          t=time.monotonic(); outputs=estimator.process_one_image(img,bboxes=bbox,masks=mask[None],inference_type="body"); infer_s=time.monotonic()-t
+          assert len(outputs)==1
+          o=outputs[0];v=np.asarray(o["pred_vertices"]);f=np.asarray(estimator.faces);joints=np.asarray(o["pred_joint_coords"])
+          assert v.shape==(18439,3) and f.shape==(36874,3) and joints.shape==(127,3) and np.isfinite(v).all() and np.isfinite(joints).all()
+          assert f.min()>=0 and f.max()<len(v)
+          mesh=trimesh.Trimesh(vertices=v,faces=f,process=False)
+          glb=mesh.export(file_type="glb");check=trimesh.load(io.BytesIO(glb),file_type="glb",force="mesh",process=False)
+          assert len(check.vertices)==len(v) and len(check.faces)==len(f)
+          # Projection follows the public estimator's camera coordinates; diagnostic, not independent ground truth.
+          cam=np.asarray(o["pred_cam_t"]).reshape(3);focal=float(np.asarray(o["focal_length"]).reshape(-1)[0])
+          xyz=v+cam;h,w=mask.shape;valid=xyz[:,2]>1e-5
+          pix=xyz[:,:2]/np.maximum(xyz[:,2:3],1e-5)*focal+np.array([w/2,h/2])
+          raster=np.zeros((h,w),np.uint8)
+          for tri in f:
+              if valid[tri].all() and np.isfinite(pix[tri]).all():
+                  cv2.fillConvexPoly(raster,np.clip(np.round(pix[tri]),-10000,10000).astype(np.int32),1)
+          sil=raster.astype(bool);iou=float((sil&mask).sum()/max(1,(sil|mask).sum()))
+          report=dict(scope="real private GTA frame; original SAM3D Body weights; CPU FP32 compatibility; mask-conditioned reconstruction; not independently certified",load_s=load_s,inference_s=infer_s,vertices=len(v),triangles=len(f),joints=len(joints),watertight=bool(mesh.is_watertight),glb_roundtrip=True,mask_iou_diagnostic=iou,mask_area=int(mask.sum()),projected_area=int(sil.sum()),actual_inference=True,production_green=False)
+          print("GVP_GTA_BODY_RECEIPT",json.dumps(report),flush=True)
+          buf=io.BytesIO()
+          with zipfile.ZipFile(buf,"w",compression=zipfile.ZIP_DEFLATED) as z:
+              z.writestr("character.glb",glb)
+              z.writestr("report.json",json.dumps(report))
+              params=io.BytesIO();np.savez_compressed(params,**{k:np.asarray(o[k]) for k in ("pred_joint_coords","pred_global_rots","pred_cam_t","focal_length","shape_params","body_pose_params","mhr_model_params")})
+              z.writestr("pose.npz",params.getvalue())
+              ok,png=cv2.imencode(".png",raster*255);assert ok;z.writestr("projection.png",png.tobytes())
+          key=serialization.load_pem_public_key(c["result_public_key"].encode());k=AESGCM.generate_key(bit_length=256);nonce=os.urandom(12)
+          ct=AESGCM(k).encrypt(nonce,buf.getvalue(),os.environ["GITHUB_RUN_ID"].encode())
+          wrapped=key.encrypt(k,padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+          enc=lambda x:base64.b64encode(x).decode()
+          data=enc(ct)
+          print("GVP_BODY_ENCRYPTED_HEADER",json.dumps(dict(key=enc(wrapped),nonce=enc(nonce),length=len(data),sha256=hashlib.sha256(ct).hexdigest())),flush=True)
+          for i in range(0,len(data),8000): print("GVP_BODY_ENCRYPTED_CHUNK",i//8000,data[i:i+8000],flush=True)
+          PY
+      - name: Cleanup private data
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/weights" "$RUNNER_TEMP/gvp-private.zip" "$RUNNER_TEMP/gvp-private-config.json"
