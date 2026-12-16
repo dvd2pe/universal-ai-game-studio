@@ -17,10 +17,12 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.10.0 torchvision==0.25.0
-          python -m pip install 'setuptools<81' einops opencv-python-headless pycocotools scipy
+          python -m pip install 'setuptools<81' einops opencv-python-headless pycocotools scipy triton==3.6.0 decord
           curl -fsSL --retry 1 https://codeload.github.com/facebookresearch/sam3/tar.gz/a922b94a49a24e442a452361d1cc661bd969d2f4 -o "$RUNNER_TEMP/sam3.tar.gz"
           tar xzf "$RUNNER_TEMP/sam3.tar.gz" -C "$RUNNER_TEMP"
           python -m pip install "$RUNNER_TEMP/sam3-a922b94a49a24e442a452361d1cc661bd969d2f4"
+      - name: Preflight imports without GPU
+        run: python -c 'import torch,triton; from sam3.model_builder import build_sam3_multiplex_video_predictor; print("GVP_SAM31_IMPORT_PASS",torch.__version__,triton.__version__)'
       - name: Load verified checkpoint safely and inspect tensors
         run: |
           set -euo pipefail
