@@ -66,11 +66,14 @@ jobs:
       - name: Reconstruct same 45-frame static world reference using stronger COLMAP connectivity
         run: |
           set -euo pipefail
-          pip install pycolmap==3.11.1 numpy==1.26.4 pillow==11.3.0
+          pip install pycolmap==3.11.1 numpy==1.26.4 pillow==11.3.0 imageio-ffmpeg==0.6.0
           python - <<'PY'
           import os,json,hashlib,subprocess,zipfile,time,base64,io
           from pathlib import Path
           import pycolmap as pc
+          import imageio_ffmpeg
+          ffmpeg=imageio_ffmpeg.get_ffmpeg_exe()
+          subprocess.run([ffmpeg,'-version'],check=True,stdout=subprocess.DEVNULL)
           from PIL import Image,ImageDraw
           from cryptography.hazmat.primitives import serialization,hashes
           from cryptography.hazmat.primitives.asymmetric import padding
@@ -84,7 +87,7 @@ jobs:
           (p/"source.webm").write_bytes(video)
           frames=p/"frames";masks=p/"masks";models=p/"models"
           for d in (frames,masks,models):d.mkdir()
-          subprocess.run(["ffmpeg","-v","error","-ss","241.4","-i",str(p/"source.webm"),"-t","30","-vf","fps=1.5,crop=960:490:0:0","-threads","2",str(frames/"%04d.png")],check=True)
+          subprocess.run([ffmpeg,"-v","error","-ss","241.4","-i",str(p/"source.webm"),"-t","30","-vf","fps=1.5,crop=960:490:0:0","-threads","2",str(frames/"%04d.png")],check=True)
           paths=sorted(frames.glob("*.png"));assert len(paths)==45
           mask=Image.new("L",(960,490),255);draw=ImageDraw.Draw(mask)
           for rect in [(0,0,265,105),(385,0,600,60),(700,0,959,135),(0,340,170,489),(740,365,959,489),(245,245,650,489)]:draw.rectangle(rect,fill=0)
