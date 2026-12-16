@@ -1,0 +1,72 @@
+name: GVP SAM 3.1 runtime and Modal budget diagnostics
+on:
+  push:
+    branches: [qa/gvp-sam-recovery]
+    paths: ['.github/workflows/gvp-sam31-runtime.yml']
+permissions:
+  contents: read
+jobs:
+  runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install official pinned code and CPU dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.10.0 torchvision==0.25.0
+          python -m pip install 'setuptools<81' einops opencv-python-headless pycocotools scipy
+          curl -fsSL --retry 1 https://codeload.github.com/facebookresearch/sam3/tar.gz/a922b94a49a24e442a452361d1cc661bd969d2f4 -o "$RUNNER_TEMP/sam3.tar.gz"
+          tar xzf "$RUNNER_TEMP/sam3.tar.gz" -C "$RUNNER_TEMP"
+          python -m pip install "$RUNNER_TEMP/sam3-a922b94a49a24e442a452361d1cc661bd969d2f4"
+      - name: Load verified checkpoint safely and inspect tensors
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 1 --max-time 420 https://huggingface.co/cubert-gmbh/sam3.1/resolve/8f2b686/sam3.1_multiplex.pt -o sam3.1_multiplex.pt
+          echo "0567debeec80ba4ac6369540c6c248025283cb3ff2b92827509e57e2b3541cb6  sam3.1_multiplex.pt" | sha256sum -c
+          python - <<'PY'
+          import torch,json,time
+          t=time.monotonic()
+          ck=torch.load("sam3.1_multiplex.pt",map_location="cpu",weights_only=True,mmap=True)
+          if "model" in ck: ck=ck["model"]
+          tensors=[v for v in ck.values() if isinstance(v,torch.Tensor)]
+          assert tensors
+          print("GVP_SAM31_SAFE_LOAD",json.dumps(dict(tensors=len(tensors),elements=sum(v.numel() for v in tensors),dtypes=sorted({str(v.dtype) for v in tensors}),seconds=time.monotonic()-t,cuda=torch.cuda.is_available(),inference=False)))
+          PY
+      - name: Import official predictor API
+        run: |
+          python - <<'PY'
+          import inspect,json
+          from sam3.model_builder import build_sam3_multiplex_video_predictor
+          print("GVP_SAM31_RUNTIME_IMPORT",json.dumps(dict(parameters=list(inspect.signature(build_sam3_multiplex_video_predictor).parameters),inference=False)))
+          PY
+      - name: Remove transient checkpoint
+        if: always()
+        run: rm -f "$RUNNER_TEMP/sam3.1_multiplex.pt"
+  budget:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Inspect official billing response for explicit credit balance and spend cap
+        run: |
+          set -euo pipefail
+          test -n "$MODAL_TOKEN_ID" && test -n "$MODAL_TOKEN_SECRET"
+          pip -q install modal==1.7.0
+          modal billing summary --for "this month" --json > "$RUNNER_TEMP/billing.json"
+          python - <<'PY'
+          import json,os,decimal
+          d=json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"billing.json")))
+          fields=sorted(d)
+          adj=d.get("adjustments") or {}
+          print("GVP_MODAL_BUDGET",json.dumps(dict(billed_zero=decimal.Decimal(str(d["billed_cost"]))==0,metered_under_25=decimal.Decimal(str(d["metered_cost"]))<25,fields=fields,adjustment_keys=sorted(adj) if isinstance(adj,dict) else [],explicit_credit_balance_present=any(k in d for k in ("remaining_credits","credit_balance","available_credits")),explicit_spend_cap_present=any(k in d for k in ("spend_limit","spending_limit","max_paid_spend")),gpu_started=False)))
+          PY
+          rm -f "$RUNNER_TEMP/billing.json"
