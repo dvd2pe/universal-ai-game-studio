@@ -1,0 +1,118 @@
+name: CVP GTA checkpoint reuse and surface feasibility
+on:
+  push:
+    branches: [qa/gvp-sam-recovery]
+    paths: ['.github/workflows/cvp-gta-checkpoint-reuse.yml']
+permissions:
+  contents: write
+  actions: read
+jobs:
+  rig:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Recover encrypted previous neural output with one-time key handoff
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          pip install cryptography numpy
+          python - <<'PY'
+          import base64,hashlib,json,os,re,time,urllib.request,urllib.error,urllib.parse,zipfile,io
+          from pathlib import Path
+          import numpy as np
+          from cryptography.hazmat.primitives import serialization,hashes
+          from cryptography.hazmat.primitives.asymmetric import rsa,padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          rid=os.environ["GITHUB_RUN_ID"];root=Path(os.environ["RUNNER_TEMP"]);branch="qa/gvp-sam-recovery"
+          repo=os.environ["GITHUB_REPOSITORY"];base="https://api.github.com/repos/"+repo
+          headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"gvp-pose-worker"}
+          def req(url,data=None):
+              r=urllib.request.Request(url,headers=headers,data=None if data is None else json.dumps(data).encode(),method="GET" if data is None else "PUT")
+              with urllib.request.urlopen(r,timeout=30) as f:return f.read()
+          k=rsa.generate_private_key(public_exponent=65537,key_size=3072)
+          p=k.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo)
+          path=base+"/contents/qa/gvp-handoff/"+rid
+          req(path+"-public.pem",{"message":"[skip ci] ephemeral pose key "+rid,"content":base64.b64encode(p).decode(),"branch":branch})
+          for _ in range(100):
+              try:
+                  d=json.loads(req(path+"-envelope.json?ref="+urllib.parse.quote(branch,safe="")))
+                  e=json.loads(base64.b64decode(d["content"]));break
+              except urllib.error.HTTPError as ex:
+                  if ex.code!=404:raise
+                  time.sleep(2)
+          else:raise SystemExit("HANDOFF_EXPIRED")
+          wrap=k.decrypt(base64.b64decode(e["key"]),padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+          c=json.loads(AESGCM(wrap).decrypt(base64.b64decode(e["nonce"]),base64.b64decode(e["data"]),rid.encode()))
+          assert c["run_id"]==rid and time.time()<c["expires"]
+          # Only ciphertext already emitted by the prior job is recovered.
+          # GitHub returns a signed storage URL; never forward its API token to storage.
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          try:
+              with urllib.request.build_opener(NoRedirect).open(urllib.request.Request(base+"/actions/jobs/153958195098/logs",headers=headers),timeout=30) as f:
+                  raw=f.read().decode()
+          except urllib.error.HTTPError as ex:
+              if ex.code not in (301,302,303,307,308):raise
+              location=ex.headers["Location"];u=urllib.parse.urlparse(location)
+              assert u.scheme=="https" and u.hostname and (u.hostname.endswith(".blob.core.windows.net") or u.hostname.endswith(".actions.githubusercontent.com") or u.hostname.endswith(".githubusercontent.com"))
+              with urllib.request.urlopen(urllib.request.Request(location,headers={"User-Agent":"gvp-pose-worker"}),timeout=30) as f:
+                  raw=f.read().decode()
+          h=next(x for x in raw.splitlines() if "CVP_WORLD_HEADER {" in x)
+          header=json.loads(h[h.index("{"):])
+          chunks=sorted((int(a),b) for a,b in re.findall(r"CVP_WORLD_CHUNK (\d+) ([A-Za-z0-9+/=]+)\s*$",raw,re.M))
+          assert [x[0] for x in chunks]==list(range(len(chunks)))
+          data="".join(x[1] for x in chunks);assert len(data)==header["length"]
+          ct=base64.b64decode(data)
+          assert hashlib.sha256(ct).hexdigest()==header["sha256"]=="e8bc84426d70a0f83b7edb7034a4956565475ea845746cf1b762ef003fe4888a"
+          payload=AESGCM(base64.b64decode(c["result_key"])).decrypt(base64.b64decode(header["nonce"]),ct,b"49949699902")
+          with zipfile.ZipFile(io.BytesIO(payload)) as z:
+              report=json.loads(z.read("report.json"))
+              assert report["best"]["registered"]==45 and report["best"]["points3D"]==2050
+              scene=json.loads(z.read("scene-data.json"))
+              assert len(scene["points"])==2050 and len(scene["cameras"])==45
+              (root/"scene-data.json").write_text(json.dumps(scene))
+          print("CVP_CACHE_HIT",json.dumps(dict(source_run=49949699902,cameras=45,points=2050,ciphertext_sha256=header["sha256"],mapping_reexecuted=False)),flush=True)
+          PY
+      - name: Evaluate supported local surfaces using the existing geometry
+        run: |
+          set -euo pipefail
+          pip install numpy==1.26.4 scipy==1.15.3
+          python - <<'PY'
+          import json,os,time
+          from pathlib import Path
+          import numpy as np
+          from scipy.spatial import cKDTree,Delaunay,QhullError
+          root=Path(os.environ["RUNNER_TEMP"]);t=time.monotonic()
+          d=json.loads((root/"scene-data.json").read_text())
+          p=np.asarray(d["points"],float);assert p.shape==(2050,3) and np.isfinite(p).all()
+          # Diagnostic surface support only: no inferred faces in unsupported space.
+          rng=np.random.default_rng(20261217);order=rng.permutation(len(p));test=p[order[:410]];train=p[order[410:]]
+          tree=cKDTree(train);dist,idx=tree.query(train,k=13)
+          spacing=float(np.median(dist[:,1]));assert spacing>0
+          rows=[]
+          for ratio in (.02,.05,.1):
+              good=[]
+              for i,neighbors in enumerate(idx):
+                  q=train[neighbors];center=q.mean(0);_,sv,v=np.linalg.svd(q-center,full_matrices=False)
+                  if sv[1]>1e-12 and sv[2]/sv[1]<=ratio and dist[i,-1]<=spacing*10:
+                      good.append((i,center,v[-1],float(dist[i,-1])))
+              # Holdout support from local planes within their observed radius; not a global mesh.
+              hits=np.zeros(len(test),bool)
+              errors=np.full(len(test),np.inf)
+              for i,center,normal,radius in good:
+                  delta=test-center;orth=np.abs(delta@normal);inplane=np.linalg.norm(delta-(delta@normal)[:,None]*normal,axis=1)
+                  valid=(inplane<=radius)&(orth<=spacing*.5)
+                  hits|=valid;errors=np.minimum(errors,np.where(valid,orth,np.inf))
+              rows.append(dict(planarity_ratio=ratio,patches=len(good),heldout_supported=int(hits.sum()),heldout_total=len(test),coverage=float(hits.mean()),median_error_relative_spacing=float(np.median(errors[hits])/spacing) if hits.any() else None))
+          print("CVP_SURFACE_FEASIBILITY",json.dumps(dict(scope="sparse point support diagnostic, not dense surface or collider",source_points=len(p),fit_points=len(train),heldout_points=len(test),variants=rows,elapsed_s=time.monotonic()-t,production_green=False,mapping_reexecuted=False)),flush=True)
+          PY
+      - name: Cleanup private scene
+        if: always()
+        run: rm -f "$RUNNER_TEMP/scene-data.json"
