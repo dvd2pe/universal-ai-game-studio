@@ -1,0 +1,48 @@
+name: CVP existing Modal CPU qualification
+on:
+  push:
+    branches: [qa/modal-auth-preflight-20261214]
+    paths: ['.github/workflows/cvp-modal-cpu-qualification.yml']
+permissions:
+  contents: read
+concurrency:
+  group: cvp-modal-cpu-qualification
+  cancel-in-progress: false
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - name: Reuse existing credentials and test one bounded CPU call
+        run: |
+          set -euo pipefail
+          test -n "$MODAL_TOKEN_ID" && test -n "$MODAL_TOKEN_SECRET"
+          pip install -q modal==1.7.0
+          cat > /tmp/cpu_probe.py <<'PY'
+          import modal,hashlib
+          from decimal import Decimal as D
+          app=modal.App("cvp-cpu-qualification")
+          @app.function(cpu=1,memory=128,timeout=30,retries=0,min_containers=0,max_containers=1)
+          def probe():
+              import hashlib
+              return hashlib.sha256(b"cvp-cpu-only-v1").hexdigest()
+          @app.local_entrypoint()
+          def main():
+              assert probe.remote()==hashlib.sha256(b"cvp-cpu-only-v1").hexdigest()
+              print("CVP_MODAL_CPU_PASS")
+          PY
+          python3 - <<'PY'
+          import modal
+          from decimal import Decimal as D
+          w=modal.Workspace.from_context();w.hydrate()
+          name=w.name() if callable(w.name) else w.name
+          assert name=="davideit"
+          s=w.billing.summary();m,b=D(str(s.metered_cost)),D(str(s.billed_cost))
+          assert m.is_finite() and m>=0 and b==0
+          assert m+D("0.05")<=D("15.45"),"CREDIT_TRANCHE_GUARD"
+          print("CVP_EXISTING_MODAL_AUTH_PASS")
+          PY
+          timeout 120s modal run /tmp/cpu_probe.py
