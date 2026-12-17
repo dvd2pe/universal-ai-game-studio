@@ -1,0 +1,22 @@
+name: CVP existing compute access preflight
+on:
+  push:
+    branches: [qa/modal-auth-preflight-20261214]
+    paths: ['.github/workflows/cvp-modal-private-access-preflight.yml']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    if: github.repository == 'dvd2pe/universal-ai-game-studio' && github.ref == 'refs/heads/qa/modal-auth-preflight-20261214'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check existing credential availability without displaying values
+        env:
+          MODAL_OK: ${{ secrets.MODAL_TOKEN_ID != '' && secrets.MODAL_TOKEN_SECRET != '' }}
+          BRIDGE_OK: ${{ secrets.CVP_BRIDGE_TOKEN != '' && secrets.CVP_BRIDGE_CONFIG != '' }}
+          APP_OK: ${{ secrets.CVP_APP_ID != '' && secrets.CVP_APP_PRIVATE_KEY != '' && secrets.CVP_TARGETS_JSON != '' }}
+        run: |
+          echo "CVP_MODAL_EXISTING_AUTH=$MODAL_OK"
+          echo "CVP_PRIVATE_BRIDGE_CONFIGURED=$BRIDGE_OK"
+          echo "CVP_PRIVATE_APP_CONFIGURED=$APP_OK"
