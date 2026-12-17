@@ -1,0 +1,79 @@
+name: CVP authenticated native chain independent audit
+on:
+  workflow_run:
+    workflows: ['CVP authenticated native successor chain']
+    types: [completed]
+    branches: [main]
+  push:
+    branches: [main]
+    paths: ['.github/workflows/cvp-native-chain-audit.yml']
+permissions:
+  actions: read
+  contents: write
+jobs:
+  audit:
+    if: github.event_name == 'push' || (github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.event == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CHILD: ${{ github.event.workflow_run.id || '49955999213' }}
+    steps:
+      - name: Verify native chain provenance, results and decision
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json,os,subprocess,re,hashlib,base64,time,urllib.request,urllib.error,urllib.parse
+          repo=os.environ["GITHUB_REPOSITORY"];child=os.environ["CHILD"];assert child.isdigit()
+          def api(path):return json.loads(subprocess.check_output(["gh","api",path],timeout=20))
+          def get(path):return base64.b64decode(api(f"repos/{repo}/contents/qa/cvp-native-chain/{path}?ref=main")["content"])
+          def run(id):
+              a=api(f"repos/{repo}/actions/runs/{id}")
+              assert a["head_repository"]["full_name"]==repo and a["path"]==".github/workflows/cvp-native-chain.yml" and a["head_branch"]=="main" and a["run_attempt"]==1
+              assert api(f"repos/{repo}/contents/.github/workflows/cvp-native-chain.yml?ref="+a["head_sha"])["sha"]=="cd495890fca7147192035ad07299edf42ffda557"
+              return a
+          for _ in range(60):
+              c=run(child)
+              if c["status"]=="completed":break
+              time.sleep(2)
+          assert c["status"]=="completed" and c["event"]=="workflow_dispatch"
+          title=re.fullmatch(r"CVP native chain ([0-9]+) consume",c["display_title"]);assert title
+          parent=title[1];p=run(parent);assert p["event"]=="push"
+          a=json.loads(get(parent+"-producer-receipt.json"));assert a["parent"]==parent and a["child"]==child
+          e=json.loads(get(child+"-surface-envelope.json"))
+          assert e["parent"]==parent and e["child"]==child and hashlib.sha256(base64.b64decode(e["data"],validate=True)).hexdigest()==a["ciphertext_sha256"]==e["sha256"]
+          assert p["status"]=="completed" and p["conclusion"]=="success"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          def logs(job):
+              req=urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/jobs/{job}/logs",headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"User-Agent":"cvp-chain-audit"})
+              try:
+                  with urllib.request.build_opener(NoRedirect).open(req,timeout=20) as f:return f.read().decode()
+              except urllib.error.HTTPError as ex:
+                  if ex.code not in (301,302,303,307,308):raise
+                  u=ex.headers["Location"];h=urllib.parse.urlparse(u);assert h.scheme=="https" and h.hostname and (h.hostname.endswith(".blob.core.windows.net") or h.hostname.endswith(".actions.githubusercontent.com") or h.hostname.endswith(".githubusercontent.com"))
+                  with urllib.request.urlopen(urllib.request.Request(u,headers={"User-Agent":"cvp-chain-audit"}),timeout=30) as f:return f.read().decode()
+          def marker(raw,name,required=True):
+              x=re.findall(r"^\d{4}-\d{2}-\d{2}T[0-9:.]+Z "+name+r" (\{.*\})\s*$",raw,re.M)
+              assert len(x)==1 or (not required and not x),name
+              return json.loads(x[0]) if x else None
+          jobs=api(f"repos/{repo}/actions/runs/{child}/jobs")["jobs"]
+          assert len(jobs)==1
+          raw=logs(jobs[0]["id"])
+          receipt=marker(raw,"CVP_CHAIN_CONSUMER_AUTHENTICATED",False)
+          if receipt:
+              assert receipt["parent"]==parent and receipt["child"]==child and receipt["sha256"]==a["payload_sha256"] and receipt["manual_handoff"] is False
+          stress=marker(raw,"CVP_CHAIN_NATIVE_STRESS",False)
+          passed=bool(c["conclusion"]=="success" and receipt and stress and stress["pass"] is True)
+          if passed:
+              assert stress["triangles"]==stress["ray_probes"]==stress["ray_hits"]==stress["sweep_probes"]==stress["sweep_contacts"]==1462 and stress["misses"]==0 and stress["production_green"] is False
+          result=dict(parent=parent,child=child,independent_audit_run=os.environ["GITHUB_RUN_ID"],topology=a["topology"],encrypted_checkpoint_verified=True,automatic_transfer_verified=bool(receipt),stress=stress,stress_pass=passed,model_calls=0,production_green=False,next_action="DENSE_MULTI_VIEW_AND_METRIC_CALIBRATION" if passed else "DIAGNOSE_NATIVE_STRESS_FAILURE",blockers=["NO_DENSE_WORLD","NO_METRIC_SCALE","NO_VISUAL_SSIM","GLM_SPEND_CAP_UNVERIFIED","NO_PERSISTENT_AUTHORIZED_SEED"])
+          path=f"repos/{repo}/contents/qa/cvp-production-evidence/{child}-native-chain-audit.json"
+          # Idempotent: a concurrent event or initial bootstrap can audit the same child only once.
+          payload=dict(branch="main",message="[skip ci] CVP native chain independent audit "+child,content=base64.b64encode(json.dumps(result,sort_keys=True).encode()).decode())
+          put=subprocess.run(["gh","api","--method","PUT",path,"--input","-"],input=json.dumps(payload).encode(),capture_output=True,timeout=20)
+          if put.returncode:
+              stored=json.loads(base64.b64decode(api(path+"?ref=main")["content"]))
+              assert {k:v for k,v in stored.items() if k!="independent_audit_run"}=={k:v for k,v in result.items() if k!="independent_audit_run"}
+          print("CVP_CHAIN_INDEPENDENT_AUDIT",json.dumps(result),flush=True)
+          PY
