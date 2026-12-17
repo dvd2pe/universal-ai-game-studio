@@ -1,0 +1,71 @@
+name: CVP checkpoint reuse automatic successor audit
+on:
+  workflow_run:
+    workflows: ['CVP GTA checkpoint reuse and surface feasibility']
+    types: [completed]
+    branches: [qa/gvp-sam-recovery]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  audit:
+    if: github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: ${{ github.event.workflow_run.id }}
+    steps:
+      - name: Independently verify actual predecessor and geometry candidate
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json,os,subprocess,re,time,math,base64,hashlib,urllib.request,urllib.error,urllib.parse
+          repo=os.environ["GITHUB_REPOSITORY"];rid=os.environ["SOURCE_RUN"]
+          def api(path):
+              return json.loads(subprocess.check_output(["gh","api",path]))
+          started=time.monotonic()
+          for _ in range(60):
+              run=api(f"repos/{repo}/actions/runs/{rid}")
+              assert run["head_repository"]["full_name"]==repo and run["head_branch"]=="qa/gvp-sam-recovery"
+              assert run["path"]==".github/workflows/cvp-gta-checkpoint-reuse.yml"
+              assert run["head_sha"]=="877c6229c3c37751caf5df6d60683d5fc0010fa8"
+              if run["status"]=="completed":break
+              time.sleep(5)
+          assert run["status"]=="completed"
+          if run["conclusion"]!="success":
+              print("CVP_SUCCESSOR_BLOCKER",json.dumps(dict(source_run=rid,conclusion=run["conclusion"],production_green=False)),flush=True)
+              raise SystemExit(4)
+          jobs=api(f"repos/{repo}/actions/runs/{rid}/jobs")["jobs"]
+          assert len(jobs)==1 and jobs[0]["conclusion"]=="success"
+          # API authorization belongs only to api.github.com, not signed storage.
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          req=urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/jobs/{jobs[0]['id']}/logs",headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"cvp-world-audit"})
+          try:
+              with urllib.request.build_opener(NoRedirect).open(req,timeout=30) as f:raw=f.read().decode()
+          except urllib.error.HTTPError as ex:
+              if ex.code not in (301,302,303,307,308):raise
+              location=ex.headers["Location"];u=urllib.parse.urlparse(location)
+              assert u.scheme=="https" and u.hostname and (u.hostname.endswith(".blob.core.windows.net") or u.hostname.endswith(".actions.githubusercontent.com") or u.hostname.endswith(".githubusercontent.com"))
+              with urllib.request.urlopen(urllib.request.Request(location,headers={"User-Agent":"cvp-world-audit"}),timeout=30) as f:raw=f.read().decode()
+          def line(marker):
+              matches=re.findall(r"^\d{4}-\d{2}-\d{2}T[0-9:.]+Z "+marker+r" (\{.*\})\s*$",raw,re.M)
+              assert len(matches)==1,marker
+              return json.loads(matches[0])
+          cache=line("CVP_CACHE_HIT")
+          report=line("CVP_SURFACE_FEASIBILITY")
+          assert cache["source_run"]==49949699902 and cache["cameras"]==45 and cache["points"]==2050
+          assert cache["ciphertext_sha256"]=="e8bc84426d70a0f83b7edb7034a4956565475ea845746cf1b762ef003fe4888a"
+          assert cache["mapping_reexecuted"] is False and report["mapping_reexecuted"] is False
+          assert report["source_points"]==2050 and report["fit_points"]+report["heldout_points"]==2050
+          assert report["production_green"] is False
+          rows=report["variants"]
+          assert len(rows)==3
+          for row in rows:
+              assert row["heldout_total"]==410 and 0<=row["heldout_supported"]<=410
+              assert abs(row["coverage"]-row["heldout_supported"]/410)<1e-8
+          best=max(rows,key=lambda x:(x["coverage"],-x["planarity_ratio"]))
+          result=dict(source_run=rid,source_job=jobs[0]["id"],cache_verified=True,mapping_reexecuted=False,prior_mapping_seconds=137.324624461,diagnostic_seconds=report["elapsed_s"],best=best,scope="checkpoint cache reuse and sparse support only, not visual parity",next_action="DEPTH_FUSION_WITH_AUTHORIZED_SOURCE",production_green=False)
+          print("CVP_REUSE_SUCCESSOR_RECEIPT",json.dumps(result),flush=True)
+          PY
