@@ -1,0 +1,111 @@
+name: CVP autonomous production evidence director
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/cvp-production-director.yml']
+  workflow_run:
+    workflows: ['CVP continuous world successor audit']
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      source:
+        required: true
+        type: string
+      phase:
+        required: true
+        type: string
+permissions:
+  actions: write
+  contents: write
+jobs:
+  supervise:
+    if: github.run_attempt == 1 && (github.event_name != 'workflow_run' || (github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.conclusion == 'success'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: cvp-production-director
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE: ${{ inputs.source || github.event.workflow_run.id || '49950358266' }}
+      PHASE: ${{ inputs.phase || 'audit' }}
+    steps:
+      - name: Evidence-driven CPU supervisor with 2-second process watchdog
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json,os,subprocess,re,time,hashlib,base64,urllib.request,urllib.error,urllib.parse,math,tempfile
+          repo=os.environ["GITHUB_REPOSITORY"];source=os.environ["SOURCE"];phase=os.environ["PHASE"];rid=os.environ["GITHUB_RUN_ID"]
+          assert re.fullmatch(r"[0-9]{1,20}",source) and phase in ("audit","roi")
+          assert os.environ["GITHUB_REF_NAME"]=="main"
+          def cmd(args,body=None,deadline=60):
+              # No shell, no model-generated commands, bounded subprocess and heartbeat.
+              start=time.monotonic()
+              with tempfile.TemporaryFile() as out,tempfile.TemporaryFile() as err:
+                  p=subprocess.Popen(args,stdin=subprocess.PIPE if body else subprocess.DEVNULL,stdout=out,stderr=err,start_new_session=True)
+                  if body:p.stdin.write(body);p.stdin.close()
+                  try:
+                      while p.poll() is None:
+                          if time.monotonic()-start>deadline:raise TimeoutError("WATCHDOG_COMMAND_DEADLINE")
+                          time.sleep(2)
+                      if p.returncode:raise RuntimeError("COMMAND_FAILED_"+str(p.returncode))
+                      out.seek(0);return out.read()
+                  finally:
+                      if p.poll() is None:
+                          import signal
+                          os.killpg(p.pid,signal.SIGKILL);p.wait()
+          def api(path):return json.loads(cmd(["gh","api",path]))
+          def digest(d):return hashlib.sha256(json.dumps(d,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
+          def path(p):return f"repos/{repo}/contents/qa/cvp-production-evidence/{source}-{p}.json"
+          def load(p):return json.loads(base64.b64decode(api(path(p)+"?ref=main")["content"]))
+          def persist(p,r):
+              payload=dict(branch="main",message="[skip ci] CVP production evidence "+source+" "+p,content=base64.b64encode(json.dumps(r,sort_keys=True).encode()).decode())
+              # Atomic create-only write prevents duplicate phase execution from dispatching again.
+              cmd(["gh","api","--method","PUT",path(p),"--input","-"],json.dumps(payload).encode())
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kw):return None
+          def logs(job):
+              req=urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/jobs/{job}/logs",headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"User-Agent":"cvp-director"})
+              try:
+                  with urllib.request.build_opener(NoRedirect).open(req,timeout=20) as f:return f.read(12_000_001).decode()
+              except urllib.error.HTTPError as ex:
+                  if ex.code not in (301,302,303,307,308):raise
+                  url=ex.headers["Location"];u=urllib.parse.urlparse(url)
+                  assert u.scheme=="https" and u.hostname and (u.hostname.endswith(".blob.core.windows.net") or u.hostname.endswith(".actions.githubusercontent.com") or u.hostname.endswith(".githubusercontent.com"))
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={"User-Agent":"cvp-director"}),timeout=30) as f:return f.read(12_000_001).decode()
+          def marker(raw,name):
+              rows=re.findall(r"^\d{4}-\d{2}-\d{2}T[0-9:.]+Z "+name+r" (\{.*\})\s*$",raw,re.M)
+              assert len(rows)==1,name
+              return json.loads(rows[0])
+          def verified(run_id,workflow,branch):
+              run=api(f"repos/{repo}/actions/runs/{run_id}")
+              assert run["head_repository"]["full_name"]==repo and run["head_branch"]==branch and run["path"]==workflow and run["conclusion"]=="success" and run["status"]=="completed"
+              j=api(f"repos/{repo}/actions/runs/{run_id}/jobs")["jobs"]
+              assert len(j)==1 and j[0]["conclusion"]=="success"
+              return j[0]["id"]
+          start=time.monotonic()
+          if phase=="audit":
+              job=verified(source,".github/workflows/cvp-world-successor-audit.yml","main")
+              d=marker(logs(job),"CVP_CONTINUOUS_SUCCESSOR_RECEIPT")
+              assert d["native_import"]["native_import"] is True and d["production_green"] is False
+              assert d["best"]["registered"]==45 and d["camera_local"]["regressions"]==0 and d["encrypted_checkpoint_verified"] is True
+              worker=verified(d["source_run"],".github/workflows/cvp-gta-world-continuous.yml","qa/gvp-sam-recovery")
+              w=marker(logs(worker),"CVP_WORLD_RECEIPT")
+              assert w["best"]==d["best"]
+              result=dict(scope="actual_world_evidence",source=source,source_worker=d["source_run"],run_id=rid,phase=phase,receipt_digest=digest(d),points=d["best"]["points3D"],cameras=45,mean_reprojection_px=d["best"]["mean_reprojection_px"],local=d["camera_local"],mapping_s=w["mapping_s"],ciphertext_sha256=d["ciphertext_sha256"],next="roi",production_green=False,model_calls=0)
+              persist(phase,result)
+              print("CVP_PRODUCTION_PHASE",json.dumps(result),flush=True)
+              cmd(["gh","workflow","run","cvp-production-director.yml","--repo",repo,"--ref","main","-f","source="+source,"-f","phase=roi"])
+              print("CVP_PRODUCTION_SUCCESSOR_DISPATCHED",source,flush=True)
+          else:
+              a=load("audit")
+              assert a["source"]==source and a["phase"]=="audit" and a["production_green"] is False
+              # Same reference but different correspondence sets: do not claim visual improvement.
+              prev=marker(logs(verified(49892475691,".github/workflows/cvp-gta-walk-world.yml","qa/gvp-sam-recovery")),"CVP_WORLD_RECEIPT")
+              assert prev["best"]["registered"]==45
+              local=a["local"]
+              result=dict(scope="actual checkpoint ROI and release gate",source=source,run_id=rid,phase=phase,previous_digest=digest(a),points_delta=a["points"]-prev["best"]["points3D"],camera_delta=0,local_px_gain=local["before"]-local["after"],mapping_seconds=a["mapping_s"],global_px_delta=a["mean_reprojection_px"]-prev["best"]["mean_reprojection_px"],ssim_delta=None,gameplay_seconds_certified=0,promote=False,blockers=["CHECKPOINT_KEY_AND_AUTHORIZED_SOURCE_TRANSPORT_UNVERIFIED","NO_DENSE_WORLD","MODAL_HARD_SPEND_LIMIT_UNVERIFIED"],next="HOLD_BLOCKED_EXECUTOR_NOT_GOAL",production_green=False,model_calls=0,seconds=time.monotonic()-start)
+              persist(phase,result)
+              print("CVP_PRODUCTION_PHASE",json.dumps(result),flush=True)
+          PY
