@@ -1,0 +1,83 @@
+name: CVP multiview independent result gate
+on:
+  workflow_run:
+    workflows: ['CVP GTA cached multiview dense CPU']
+    types: [completed]
+    branches: [qa/gvp-sam-recovery]
+  push:
+    branches: [main]
+    paths: ['.github/workflows/cvp-dense-result-gate.yml']
+permissions:
+  actions: read
+  contents: write
+jobs:
+  gate:
+    if: github.event_name == 'push' || github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE: ${{ github.event.workflow_run.id || '49956900173' }}
+    steps:
+      - name: Validate source, independent score decision and checkpoint integrity
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json,os,subprocess,re,hashlib,base64,time,urllib.request,urllib.error,urllib.parse,math
+          repo=os.environ["GITHUB_REPOSITORY"];rid=os.environ["SOURCE"];assert rid.isdigit()
+          def api(path):return json.loads(subprocess.check_output(["gh","api",path],timeout=20))
+          for _ in range(60):
+              r=api(f"repos/{repo}/actions/runs/{rid}")
+              assert r["head_repository"]["full_name"]==repo and r["head_branch"]=="qa/gvp-sam-recovery" and r["path"]==".github/workflows/cvp-gta-dense-cpu.yml" and r["head_sha"]=="67e8d89057257fea21995b38e59b1df06426cd91"
+              if r["status"]=="completed":break
+              time.sleep(2)
+          assert r["status"]=="completed"
+          jobs=api(f"repos/{repo}/actions/runs/{rid}/jobs")["jobs"]
+          assert len(jobs)==1
+          result=dict(source_run=rid,audit_run=os.environ["GITHUB_RUN_ID"],production_green=False,model_calls=0)
+          if r["conclusion"]!="success":
+              result.update(state="BLOCKED",cause="DENSE_WORKER_FAILURE",failed_steps=[s["name"] for s in jobs[0]["steps"] if s["conclusion"]=="failure"])
+          else:
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*a,**k):return None
+              req=urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/jobs/{jobs[0]['id']}/logs",headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"User-Agent":"cvp-dense-audit"})
+              try:
+                  with urllib.request.build_opener(NoRedirect).open(req,timeout=20) as f:raw=f.read().decode()
+              except urllib.error.HTTPError as ex:
+                  if ex.code not in (301,302,303,307,308):raise
+                  u=ex.headers["Location"];p=urllib.parse.urlparse(u);assert p.scheme=="https" and p.hostname and (p.hostname.endswith(".blob.core.windows.net") or p.hostname.endswith(".actions.githubusercontent.com") or p.hostname.endswith(".githubusercontent.com"))
+                  with urllib.request.urlopen(urllib.request.Request(u,headers={"User-Agent":"cvp-dense-audit"}),timeout=30) as f:raw=f.read().decode()
+              def marker(n):
+                  a=re.findall(r"^\d{4}-\d{2}-\d{2}T[0-9:.]+Z "+n+r" (\{.*\})\s*$",raw,re.M)
+                  assert len(a)==1,n
+                  return json.loads(a[0])
+              d=marker("CVP_DENSE_RECEIPT");h=marker("CVP_DENSE_HEADER")
+              assert d["source_run"]==49949699902 and d["source_video_sha256"]=="a2505c30c45126a1d6d35b54e9691d65261641b880e844f2dbcd5748b8e17d39"
+              assert len(d["heldout"])==6 and not set(d["anchors"])&set(d["heldout"]) and len(d["variants"])==3
+              assert d["production_green"] is False
+              assert "CVP_CACHED_WORLD_RECOVERED 45 2050 NO_COLMAP_REEXECUTION" in raw and "CVP_DENSE_SOURCE_VERIFIED" in raw
+              base=d["baseline"];eligible=[]
+              for row in d["variants"]:
+                  if "score" not in row:
+                      assert row["accepted"] is False;continue
+                  s=row["score"];assert len(s["views"])==len(base["views"])
+                  for v,b in zip(s["views"],base["views"]):
+                      assert v["frame"]==b["frame"] and 0<=v["coverage"]<=1 and 0<=v["mae"]<=1
+                  for metric in ("coverage","mae"):
+                      assert abs(s["mean_"+metric]-sum(v[metric] for v in s["views"])/len(s["views"]))<1e-10
+                  ok=all(v["coverage"]>=b["coverage"] for v,b in zip(s["views"],base["views"])) and s["mean_mae"]<=base["mean_mae"]+.025 and s["mean_coverage"]>base["mean_coverage"]
+                  assert row["accepted"]==ok
+                  if ok:eligible.append(row)
+              best=max(eligible,key=lambda v:v["score"]["mean_coverage"],default=None);assert best==d["best"]
+              chunks=sorted((int(i),b) for i,b in re.findall(r"^\d{4}-\d{2}-\d{2}T[0-9:.]+Z CVP_DENSE_CHUNK (\d+) ([A-Za-z0-9+/=]+)\s*$",raw,re.M))
+              assert [i for i,b in chunks]==list(range(len(chunks)))
+              data="".join(b for i,b in chunks);assert len(data)==h["length"] and hashlib.sha256(base64.b64decode(data,validate=True)).hexdigest()==h["sha256"]
+              result.update(state="PARTIAL" if best else "NO_GAIN",baseline=base,best=best,variant_count=3,ciphertext_sha256=h["sha256"],encrypted_checkpoint_verified=True,scope=d["scope"],next_action="SURFACE_FUSION_FROM_VALIDATED_DENSE_POINTS" if best else "REVIEW_CAMERA_BASELINES_AND_DEPTH_CONSISTENCY",blockers=["NO_PERSISTENT_AUTHORIZED_SEED","NO_METRIC_SCALE","NO_VISUAL_SSIM","GLM_SPEND_CAP_UNVERIFIED"])
+          path=f"repos/{repo}/contents/qa/cvp-production-evidence/{rid}-dense-audit.json"
+          payload=dict(branch="main",message="[skip ci] CVP dense result gate "+rid,content=base64.b64encode(json.dumps(result,sort_keys=True).encode()).decode())
+          put=subprocess.run(["gh","api","--method","PUT",path,"--input","-"],input=json.dumps(payload).encode(),capture_output=True,timeout=20)
+          if put.returncode:
+              old=json.loads(base64.b64decode(api(path+"?ref=main")["content"]))
+              assert {k:v for k,v in old.items() if k!="audit_run"}=={k:v for k,v in result.items() if k!="audit_run"}
+          print("CVP_DENSE_INDEPENDENT_GATE",json.dumps(result),flush=True)
+          PY
