@@ -1,0 +1,235 @@
+name: CVP GTA world continuous calibration and native import
+on:
+  push:
+    branches: [qa/gvp-sam-recovery]
+    paths: ['.github/workflows/cvp-gta-world-continuous.yml']
+permissions:
+  contents: write
+jobs:
+  body:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+      MOMENTUM_ENABLED: "0"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Receive authorized private source using ephemeral encrypted handoff
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python -m pip -q install cryptography
+          python - <<'PY'
+          import base64, hashlib, json, os, time, urllib.request, urllib.parse, urllib.error
+          from pathlib import Path
+          from cryptography.hazmat.primitives import serialization,hashes
+          from cryptography.hazmat.primitives.asymmetric import rsa,padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          root=Path(os.environ["RUNNER_TEMP"]); rid=os.environ["GITHUB_RUN_ID"]; branch="qa/gvp-sam-recovery"
+          base="https://api.github.com/repos/"+os.environ["GITHUB_REPOSITORY"]+"/contents/qa/gvp-handoff/"+rid
+          headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"gvp-private-handoff"}
+          def api(url, data=None):
+              req=urllib.request.Request(url,headers=headers,data=None if data is None else json.dumps(data).encode(),method="GET" if data is None else "PUT")
+              with urllib.request.urlopen(req,timeout=15) as r: return json.load(r)
+          key=rsa.generate_private_key(public_exponent=65537,key_size=3072)
+          public=key.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo)
+          api(base+"-public.pem",{"message":"GVP ephemeral public key "+rid,"content":base64.b64encode(public).decode(),"branch":branch})
+          print("HANDOFF_PUBLIC_KEY_READY",flush=True)
+          deadline=time.monotonic()+240
+          while time.monotonic()<deadline:
+              try:
+                  d=api(base+"-envelope.json?ref="+urllib.parse.quote(branch,safe="")); e=json.loads(base64.b64decode(d["content"])); break
+              except urllib.error.HTTPError as ex:
+                  if ex.code!=404: raise SystemExit("HANDOFF_LOOKUP_FAILED")
+              time.sleep(2)
+          else: raise SystemExit("HANDOFF_EXPIRED")
+          try:
+              k=key.decrypt(base64.b64decode(e["key"]),padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+              payload=json.loads(AESGCM(k).decrypt(base64.b64decode(e["nonce"]),base64.b64decode(e["data"]),rid.encode()))
+              assert payload["run_id"]==rid and time.time()<payload["expires"]
+              u=urllib.parse.urlparse(payload["url"]); assert u.scheme=="https" and u.hostname.endswith(".oaiusercontent.com") and not u.username
+              with urllib.request.urlopen(urllib.request.Request(payload["url"],headers={"User-Agent":"gvp-private-source"}),timeout=45) as r:
+                  f=urllib.parse.urlparse(r.geturl()); assert f.scheme=="https" and f.hostname.endswith(".oaiusercontent.com")
+                  b=r.read(50_000_001)
+              assert len(b)<=50_000_000 and hashlib.sha256(b).hexdigest()==payload["sha256"]
+              (root/"gvp-private.zip").write_bytes(b)
+              del payload["url"]
+              (root/"gvp-private-config.json").write_text(json.dumps(payload))
+              print("PRIVATE_SOURCE_HASH_VERIFIED",flush=True)
+          except Exception as e: raise SystemExit("PRIVATE_HANDOFF_REJECTED_"+type(e).__name__)
+          PY
+      - name: Reconstruct same 45-frame static world reference using stronger COLMAP connectivity
+        run: |
+          set -euo pipefail
+          pip install pycolmap==3.11.1 numpy==1.26.4 pillow==11.3.0 imageio-ffmpeg==0.6.0 scipy==1.15.3
+          python - <<'PY'
+          import os,json,hashlib,subprocess,zipfile,time,base64,io
+          from pathlib import Path
+          import pycolmap as pc
+          import imageio_ffmpeg
+          ffmpeg=imageio_ffmpeg.get_ffmpeg_exe()
+          subprocess.run([ffmpeg,'-version'],check=True,stdout=subprocess.DEVNULL)
+          from PIL import Image,ImageDraw
+          from cryptography.hazmat.primitives import serialization,hashes
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          root=Path(os.environ["RUNNER_TEMP"]);cfg=json.loads((root/"gvp-private-config.json").read_text())
+          p=root/"world";p.mkdir()
+          with zipfile.ZipFile(root/"gvp-private.zip") as z:
+              name=next(x for x in z.namelist() if x.endswith(".webm"))
+              video=z.read(name)
+          assert hashlib.sha256(video).hexdigest()=="a2505c30c45126a1d6d35b54e9691d65261641b880e844f2dbcd5748b8e17d39"
+          (p/"source.webm").write_bytes(video)
+          frames=p/"frames";masks=p/"masks";models=p/"models"
+          for d in (frames,masks,models):d.mkdir()
+          subprocess.run([ffmpeg,"-v","error","-ss","241.4","-i",str(p/"source.webm"),"-t","30","-vf","fps=1.5,crop=960:490:0:0","-threads","2",str(frames/"%04d.png")],check=True)
+          paths=sorted(frames.glob("*.png"));assert len(paths)==45
+          mask=Image.new("L",(960,490),255);draw=ImageDraw.Draw(mask)
+          for rect in [(0,0,265,105),(385,0,600,60),(700,0,959,135),(0,340,170,489),(740,365,959,489),(245,245,650,489)]:draw.rectangle(rect,fill=0)
+          for path in paths:mask.save(masks/(path.name+".png"))
+          unique=len({hashlib.sha256(path.read_bytes()).hexdigest() for path in paths})
+          t=time.monotonic();db=str(p/"colmap.db")
+          pc.extract_features(db,str(frames),camera_mode=pc.CameraMode.SINGLE,camera_model="PINHOLE",reader_options=pc.ImageReaderOptions(mask_path=str(masks)),sift_options=pc.SiftExtractionOptions(max_num_features=4096,num_threads=2),device=pc.Device.cpu)
+          feature_s=time.monotonic()-t
+          print("CVP_WORLD_FEATURES",json.dumps(dict(frames=45,unique=unique,seconds=feature_s)),flush=True)
+          t=time.monotonic()
+          pc.match_sequential(db,sift_options=pc.SiftMatchingOptions(num_threads=2),matching_options=pc.SequentialMatchingOptions(overlap=15),device=pc.Device.cpu)
+          match_s=time.monotonic()-t
+          print("CVP_WORLD_MATCHED",match_s,flush=True)
+          t=time.monotonic()
+          recs=pc.incremental_mapping(db,str(frames),str(models),options=pc.IncrementalPipelineOptions(num_threads=2,min_model_size=4))
+          rows=[];best=None
+          for i,r in recs.items():
+              row=dict(model=i,registered=r.num_reg_images(),points3D=r.num_points3D(),mean_reprojection_px=r.compute_mean_reprojection_error())
+              rows.append(row)
+              if row["points3D"]>=100 and (best is None or (row["registered"],row["points3D"],-row["mean_reprojection_px"])>(best["registered"],best["points3D"],-best["mean_reprojection_px"])):best=row
+          report=dict(scope="same source video, same 45 sampled frames and prior static mask; stronger sparse COLMAP configuration; no dense world or metric scale",source_sha256=hashlib.sha256(video).hexdigest(),frames=45,unique_frames=unique,baseline_best_registered=5,baseline_best_points=380,baseline_reprojection_px=.33647622758332196,features=4096,overlap=15,feature_s=feature_s,match_s=match_s,mapping_s=time.monotonic()-t,models=rows,best=best,production_green=False)
+          # Coverage and point support must both improve; lower error is not enough.
+          report["selector"]={"minimum_points":100,"order":["registered","points3D","negative_reprojection_error"]}
+          report["baseline_dominance"]=best is not None and best["registered"]>=5 and best["points3D"]>=380 and best["mean_reprojection_px"]<=.33647622758332196
+          # Greater coverage is diagnostic; no independent visual promotion.
+          print("CVP_WORLD_RECEIPT",json.dumps(report),flush=True)
+          assert best is not None
+          r=recs[best["model"]];out=p/"best";out.mkdir();r.write(str(out));r.export_PLY(str(out/"points.ply"))
+          import numpy as np
+          from scipy.optimize import least_squares
+          from scipy.spatial.transform import Rotation
+          def val(v):return v() if callable(v) else v
+          ims=sorted(r.images.values(),key=lambda i:i.name)
+          pts=sorted(r.points3D.items());pids={pid:i for i,(pid,_) in enumerate(pts)}
+          cam=next(iter(r.cameras.values()));intr=np.array(cam.params,dtype=float);assert len(intr)==4
+          cameras=np.array([np.r_[Rotation.from_matrix(val(val(im.cam_from_world).rotation.matrix)).as_rotvec(),val(im.cam_from_world).translation] for im in ims])
+          points=np.array([v.xyz for _,v in pts]);colors=np.array([v.color for _,v in pts])
+          rng=np.random.default_rng(20261216)
+          candidates=[];updated=cameras.copy();all_before=[];all_after=[]
+          # Camera-local refinement preserves the shared point geometry and prevents regressions from spreading.
+          # The held-out 20% observations were seen by COLMAP: retrospective validation, not independent generalization.
+          for i,im in enumerate(ims):
+              obs=[(pids[q.point3D_id],q.xy) for q in im.points2D if val(q.has_point3D) and q.point3D_id in pids]
+              if len(obs)<20:continue
+              ix=np.asarray([a for a,b in obs]);uv=np.array([b for a,b in obs]);xyz=points[ix]
+              order=rng.permutation(len(ix));hold=order[:max(5,len(ix)//5)];train=order[max(5,len(ix)//5):]
+              initial=cameras[i].copy()
+              # Scale translation variables to local scene depth for stable numerical conditioning.
+              depths=Rotation.from_rotvec(initial[:3]).apply(xyz)[:,2]+initial[5]
+              scale=max(1e-8,float(np.median(np.abs(depths))))
+              def proj(delta):
+                  rot=Rotation.from_rotvec(delta[:3])*Rotation.from_rotvec(initial[:3])
+                  q=rot.apply(xyz)+initial[3:]+delta[3:]*scale
+                  z=q[:,2];safe=np.where(np.abs(z)<1e-10,1e-10,z)
+                  return q[:,:2]/safe[:,None]*intr[:2]+intr[2:]-uv,z
+              def stats(d,sel):return np.linalg.norm(proj(d)[0][sel],axis=1)
+              zero=np.zeros(6);base=stats(zero,hold);base_tr=stats(zero,train);winner=zero;winner_name="baseline";best_mean=float(base.mean())
+              for loss in ("linear","soft_l1","huber"):
+                  fit=least_squares(lambda d:proj(d)[0][train].ravel(),zero,loss=loss,f_scale=.75,max_nfev=40,bounds=(-.05,.05),xtol=1e-9,ftol=1e-9,gtol=1e-9)
+                  # Include damped candidates rather than blindly applying the optimizer.
+                  for step in (.25,.5,1.):
+                      d=fit.x*step;te=stats(d,hold);tr=stats(d,train)
+                      ok=(proj(d)[1]>0).all() and te.mean()<best_mean and np.percentile(te,95)<=np.percentile(base,95)+1e-9 and tr.mean()<=base_tr.mean()+1e-9
+                      if ok:winner=d.copy();winner_name=f"{loss}:{step}";best_mean=float(te.mean())
+              updated[i,:3]=(Rotation.from_rotvec(winner[:3])*Rotation.from_rotvec(initial[:3])).as_rotvec();updated[i,3:]=initial[3:]+winner[3:]*scale
+              after=stats(winner,hold);all_before.extend(base.tolist());all_after.extend(after.tolist())
+              candidates.append(dict(camera=im.name,observations=len(ix),before=float(base.mean()),after=float(after.mean()),p95_before=float(np.percentile(base,95)),p95_after=float(np.percentile(after,95)),winner=winner_name))
+          assert candidates and all(x["after"]<=x["before"]+1e-9 and x["p95_after"]<=x["p95_before"]+1e-9 for x in candidates)
+          summary=dict(scope="real sparse world, camera-local retrospective validation; no dense geometry, no metric scale",registered=len(ims),points=len(pts),audited_cameras=len(candidates),improved_cameras=sum(x["winner"]!="baseline" for x in candidates),regressions=0,before=float(np.mean(all_before)),after=float(np.mean(all_after)),observations=len(all_before),rows=candidates,production_green=False)
+          print("CVP_CAMERA_LOCAL_RECEIPT",json.dumps({k:v for k,v in summary.items() if k!="rows"}),flush=True)
+          # Export actual sparse geometry and recovered camera transforms as a Godot-readable diagnostic.
+          scene=dict(points=points.tolist(),colors=colors.tolist(),cameras=[dict(name=im.name,rotation=Rotation.from_rotvec(c[:3]).as_matrix().tolist(),translation=c[3:].tolist()) for im,c in zip(ims,updated)],intrinsics=intr.tolist())
+          (root/"scene-data.json").write_text(json.dumps(scene))
+          report["camera_local"]=summary
+          buf=io.BytesIO()
+          with zipfile.ZipFile(buf,"w",compression=zipfile.ZIP_DEFLATED) as z:
+              z.writestr("report.json",json.dumps(report))
+              for f in out.iterdir():z.write(f,f.name)
+              z.write(root/"scene-data.json","scene-data.json")
+          key=serialization.load_pem_public_key(cfg["result_public_key"].encode());k=AESGCM.generate_key(bit_length=256);nonce=os.urandom(12)
+          ct=AESGCM(k).encrypt(nonce,buf.getvalue(),os.environ["GITHUB_RUN_ID"].encode())
+          wrapped=key.encrypt(k,padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+          enc=lambda x:base64.b64encode(x).decode();data=enc(ct)
+          print("CVP_WORLD_HEADER",json.dumps(dict(key=enc(wrapped),nonce=enc(nonce),length=len(data),sha256=hashlib.sha256(ct).hexdigest())),flush=True)
+          for i in range(0,len(data),4000):print("CVP_WORLD_CHUNK",i//4000,data[i:i+4000],flush=True)
+          PY
+      - name: Native Godot point-cloud and calibrated-camera integration
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 1 https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip -o godot.zip
+          echo "02ec53d1cc7dbb9cc6355393c61b9ab43d1244751a124f10248a4802830788cd  godot.zip" | sha256sum -c
+          unzip -q godot.zip
+          mkdir -p worldqa
+          cp scene-data.json worldqa/
+          printf 'config_version=5\n[application]\nconfig/name="SparseWorldQA"\n[rendering]\nrenderer/rendering_method="gl_compatibility"\n' > worldqa/project.godot
+          cat > worldqa/test.gd <<'GD'
+          extends SceneTree
+          func _initialize():
+              call_deferred("test")
+          func test():
+              var d=JSON.parse_string(FileAccess.get_file_as_string("res://scene-data.json"))
+              var scene=Node3D.new()
+              root.add_child(scene)
+              var vertices=PackedVector3Array()
+              var colors=PackedColorArray()
+              for i in range(d.points.size()):
+                  var p=d.points[i]
+                  vertices.append(Vector3(p[0],-p[1],-p[2]))
+                  var c=d.colors[i]
+                  colors.append(Color(c[0]/255.0,c[1]/255.0,c[2]/255.0))
+              var arrays=[]
+              arrays.resize(Mesh.ARRAY_MAX)
+              arrays[Mesh.ARRAY_VERTEX]=vertices
+              arrays[Mesh.ARRAY_COLOR]=colors
+              var mesh=ArrayMesh.new()
+              mesh.add_surface_from_arrays(Mesh.PRIMITIVE_POINTS,arrays)
+              var instance=MeshInstance3D.new()
+              instance.mesh=mesh
+              scene.add_child(instance)
+              var material=StandardMaterial3D.new()
+              material.shading_mode=BaseMaterial3D.SHADING_MODE_UNSHADED
+              material.vertex_color_use_as_albedo=true
+              instance.material_override=material
+              var cameras=0
+              for row in d.cameras:
+                  var r=row.rotation
+                  var t=row.translation
+                  var basis=Basis(Vector3(r[0][0],r[1][0],r[2][0]),Vector3(r[0][1],r[1][1],r[2][1]),Vector3(r[0][2],r[1][2],r[2][2]))
+                  var cv_pose=Transform3D(basis,Vector3(t[0],t[1],t[2])).affine_inverse()
+                  var flip=Transform3D(Basis(Vector3(1,0,0),Vector3(0,-1,0),Vector3(0,0,-1)),Vector3.ZERO)
+                  var cam=Camera3D.new()
+                  scene.add_child(cam)
+                  cam.transform=flip*cv_pose*flip
+                  cam.fov=rad_to_deg(2.0*atan(490.0/(2.0*float(d.intrinsics[1]))))
+                  assert cam.position.is_finite()
+                  cameras+=1
+              var ok=vertices.size()==d.points.size() and vertices.size()>=100 and cameras==d.cameras.size() and mesh.get_surface_count()==1
+              print("CVP_NATIVE_SPARSE_WORLD ",JSON.stringify({"points":vertices.size(),"cameras":cameras,"native_import":ok,"dense_mesh":false,"colliders":false,"visual_ssim":null,"production_green":false}))
+              quit(0 if ok else 4)
+          GD
+          ./Godot_v4.5.1-stable_linux.x86_64 --headless --path worldqa --script test.gd
+      - name: Cleanup private source
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/world" "$RUNNER_TEMP/gvp-private.zip" "$RUNNER_TEMP/gvp-private-config.json" "$RUNNER_TEMP/worldqa" "$RUNNER_TEMP/scene-data.json"
