@@ -1,0 +1,60 @@
+name: Public 2D GLM result executor and replay
+on:
+  push:
+    branches: [qa/public-2d-renderer-qualification-20261217]
+    paths: ['public-research/renderer_tournament.py','.github/workflows/public-2d-result-executor.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: public-2d-result-50066617719
+  cancel-in-progress: false
+jobs:
+  execute:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: public-research/renderer_tournament.py
+          sparse-checkout-cone-mode: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/$GITHUB_REPOSITORY/actions/runs/50066617719 --jq '.conclusion+" "+.head_sha' | grep -Fx 'success 981f4c0fbda2edd85e1f5c990af4cc924afe95ba'
+          gh api repos/$GITHUB_REPOSITORY/actions/jobs/154350921574 --jq '.conclusion' | grep -Fx success
+          gh api --allow-escape-sequences repos/$GITHUB_REPOSITORY/actions/jobs/154350921574/logs > "$RUNNER_TEMP/model.log"
+          unset GH_TOKEN
+          python3 public-research/renderer_tournament.py "$RUNNER_TEMP/model.log"
+  audit:
+    needs: execute
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: public-research/renderer_tournament.py
+          sparse-checkout-cone-mode: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --allow-escape-sequences repos/$GITHUB_REPOSITORY/actions/jobs/154350921574/logs > "$RUNNER_TEMP/model.log"
+          job=$(gh api repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs --jq '.jobs[]|select(.name=="execute" and .conclusion=="success")|.id')
+          [[ "$job" =~ ^[0-9]+$ ]]
+          gh api --allow-escape-sequences repos/$GITHUB_REPOSITORY/actions/jobs/$job/logs > "$RUNNER_TEMP/exec.log"
+          unset GH_TOKEN
+          python3 public-research/renderer_tournament.py "$RUNNER_TEMP/model.log" > "$RUNNER_TEMP/replay"
+          python3 - <<'PY'
+          import json,os,pathlib,re,hashlib
+          p=pathlib.Path(os.environ['RUNNER_TEMP'])
+          rows=re.findall(r'^\S+ PUBLIC_2D_TOURNAMENT (\{.*\})\s*$',(p/'exec.log').read_text(),re.M)
+          assert len(rows)==1
+          a=json.loads(rows[0]);b=json.loads((p/'replay').read_text().split(' ',1)[1]);assert a==b
+          assert a['regressions']==0 and a['gameCertified'] is False and a['productionCycles']==0
+          assert all(x>=y-1e-12 for x,y in zip(a['after'],a['baseline']))
+          print('PUBLIC_2D_FEEDBACK_AUDITED',json.dumps({'sourceRun':a['sourceRun'],'resultSha256':hashlib.sha256(rows[0].encode()).hexdigest(),'experiments':len(a['experiments']),'trials':sum(x['trials'] for x in a['experiments']),'baseline':a['baseline'],'after':a['after'],'regressions':0,'scope':'PUBLIC_SYNTHETIC_ONLY','nextDecision':a['feedback'],'modelCalls':0,'gameCertified':False},sort_keys=True),flush=True)
+          PY
