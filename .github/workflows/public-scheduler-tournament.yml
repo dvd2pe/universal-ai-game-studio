@@ -1,0 +1,55 @@
+name: Public dependency scheduler tournament
+on:
+  push:
+    branches: [main]
+    paths: ['public-research/scheduler_tournament.py', '.github/workflows/public-scheduler-tournament.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: public-scheduler-tournament
+  cancel-in-progress: false
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: public-research/scheduler_tournament.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          python3 public-research/scheduler_tournament.py --test
+          python3 public-research/scheduler_tournament.py
+  audit:
+    needs: benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: public-research/scheduler_tournament.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Independently replay public benchmark
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 public-research/scheduler_tournament.py > "$RUNNER_TEMP/replay"
+          job=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" --jq '.jobs[] | select(.name=="benchmark" and .conclusion=="success") | .id')
+          [[ "$job" =~ ^[0-9]+$ ]]
+          gh api --allow-escape-sequences "repos/$GITHUB_REPOSITORY/actions/jobs/$job/logs" > "$RUNNER_TEMP/original"
+          python3 - <<'PY'
+          import json,os,pathlib,re,hashlib
+          p=pathlib.Path(os.environ['RUNNER_TEMP'])
+          rows=re.findall(r'^\d{4}-\d{2}-\d{2}T[0-9:.]+Z PUBLIC_SCHEDULER_TOURNAMENT (\{.*\})\s*$',(p/'original').read_text(),re.M)
+          assert len(rows)==1
+          q=json.loads(rows[0]); replay=json.loads((p/'replay').read_text().splitlines()[0].split(' ',1)[1])
+          assert q==replay
+          assert q['private_inputs'] is q['gpu_launched'] is q['production_promoted'] is False
+          print('PUBLIC_SCHEDULER_AUDIT_PASS',json.dumps(q,sort_keys=True),flush=True)
+          PY
