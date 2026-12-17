@@ -1,0 +1,35 @@
+name: OMEGA existing Modal binding readback
+on:
+  push:
+    branches: [qa/modal-auth-preflight-20261214]
+    paths: ['.github/workflows/cvp-omega-modal-binding-readback.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'dvd2pe/universal-ai-game-studio' && github.ref == 'refs/heads/qa/modal-auth-preflight-20261214' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Authenticate existing workspace without launching compute
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+          CVP_BRIDGE_TOKEN_PRESENT: ${{ secrets.CVP_BRIDGE_TOKEN != '' }}
+          CVP_BRIDGE_CONFIG_PRESENT: ${{ secrets.CVP_BRIDGE_CONFIG != '' }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install -q modal==1.7.0
+          python3 - <<'PY'
+          import json,os,modal
+          receipt=dict(schema="OMEGA_MODAL_BINDING_READBACK_V1",directBindingPresent=bool(os.environ.get("MODAL_TOKEN_ID") and os.environ.get("MODAL_TOKEN_SECRET")),authenticated=False,privateBridgeNamesPresent=os.environ.get("CVP_BRIDGE_TOKEN_PRESENT")=="true" and os.environ.get("CVP_BRIDGE_CONFIG_PRESENT")=="true",privateBridgeAuthorizationVerified=False,gpuStarted=False,modelCalls=0,privateDataRead=False,billingRead=False)
+          if receipt["directBindingPresent"]:
+              try:
+                  w=modal.Workspace.from_context()
+                  w.hydrate()
+                  name=w.name() if callable(w.name) else w.name
+                  receipt["authenticated"]=name=="davideit"
+              except Exception:
+                  receipt["authenticated"]=False
+          print("OMEGA_BINDING_RECEIPT",json.dumps(receipt,sort_keys=True))
+          PY
