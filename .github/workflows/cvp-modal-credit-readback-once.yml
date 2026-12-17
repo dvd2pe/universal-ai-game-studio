@@ -1,0 +1,32 @@
+name: Modal existing workspace read-only credit admission
+on:
+  push:
+    branches: [qa/modal-auth-preflight-20261214]
+    paths: ['.github/workflows/cvp-modal-credit-readback-once.yml']
+permissions: {}
+jobs:
+  verify:
+    if: github.repository == 'dvd2pe/universal-ai-game-studio' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Read current provider accounting and unchanged public model budget gate
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install -q modal==1.7.0
+          python3 - <<'PY'
+          import json,modal
+          from decimal import Decimal as D
+          w=modal.Workspace.from_context()
+          w.hydrate()
+          name=w.name() if callable(w.name) else w.name
+          assert name=='davideit'
+          s=w.billing.summary()
+          m,b=D(str(s.metered_cost)),D(str(s.billed_cost))
+          assert all(x.is_finite() and x>=0 for x in (m,b))
+          est=D('6.389')*D(420)/D(3600)
+          print('MODAL_READ_ONLY_CREDIT_RECEIPT '+json.dumps(dict(authenticated=True,workspace=name,meteredUSD=str(m),billedUSD=str(b),existingPublicGateCapUSD='15.45',estimatedMaxActiveUSD=str(est.quantize(D('.0001'))),existingPublicGateAllowed=b==0 and m+est<=D('15.45'),hardSpendLimitVerified=False,gpuStarted=False,modelCalls=0,privateDataRead=False),sort_keys=True),flush=True)
+          PY
