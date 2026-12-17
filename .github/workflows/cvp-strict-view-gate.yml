@@ -1,0 +1,94 @@
+name: CVP-R strict per-view replay gate
+on:
+  push:
+    branches: [qa/gvp-sam-recovery]
+    paths: ['.github/workflows/cvp-strict-view-gate.yml']
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Replay authenticated source run without geometry or GPU
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          trap 'rm -f "$RUNNER_TEMP/cvp-strict-log" "$RUNNER_TEMP/cvp-strict-meta"' EXIT
+          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/153982243807" > "$RUNNER_TEMP/cvp-strict-meta"
+          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/153982243807/logs" > "$RUNNER_TEMP/cvp-strict-log"
+          python - <<'PY'
+          import json, math, os, re, copy
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"])
+          meta = json.loads((root / "cvp-strict-meta").read_text())
+          assert meta["id"] == 153982243807 and meta["run_id"] == 49956900173
+          assert meta["conclusion"] == "success"
+          raw = (root / "cvp-strict-log").read_text()
+          matches = re.findall(r"^\d{4}-\d{2}-\d{2}T[0-9:.]+Z CVP_DENSE_RECEIPT (\{.*\})\s*$", raw, re.M)
+          assert len(matches) == 1
+          data = json.loads(matches[0])
+          assert data["source_run"] == 49949699902 or str(data["source_run"]) == "49949699902"
+          assert data["source_video_sha256"] == "a2505c30c45126a1d6d35b54e9691d65261641b880e844f2dbcd5748b8e17d39"
+          def views(score):
+              rows = score["views"]
+              assert len(rows) == 6 and len({v["frame"] for v in rows}) == 6
+              for v in rows:
+                  for k in ("coverage","mae"):
+                      assert math.isfinite(v[k]) and 0 <= v[k] <= 1
+              return {v["frame"]: v for v in rows}
+          def gate(base, score):
+              b, s = views(base), views(score)
+              assert b.keys() == s.keys()
+              issues = []
+              for frame in sorted(b):
+                  for metric, delta in (("coverage", b[frame]["coverage"]-s[frame]["coverage"]),
+                                        ("mae", s[frame]["mae"]-b[frame]["mae"])):
+                      if delta > 1e-12:
+                          issues.append(dict(frame=frame,metric=metric,regression=delta))
+              gain = sum(s[k]["coverage"]-b[k]["coverage"] for k in b)/len(b)
+              return dict(eligible=not issues and gain>1e-12, coverage_gain=gain, regressions=issues)
+          b = data["baseline"]
+          assert not gate(b,b)["eligible"]
+          good = copy.deepcopy(b)
+          for v in good["views"]:
+              v["coverage"] += .001
+          assert gate(b,good)["eligible"]
+          bad = copy.deepcopy(good)
+          bad["views"][0]["mae"] += .001
+          assert not gate(b,bad)["eligible"]
+          bad = copy.deepcopy(good)
+          bad["views"][0]["coverage"] = 0
+          assert not gate(b,bad)["eligible"]
+          bad = copy.deepcopy(good)
+          bad["views"][0]["mae"] = float("nan")
+          try:
+              gate(b,bad)
+          except AssertionError:
+              pass
+          else:
+              raise AssertionError("NaN accepted")
+          bad = copy.deepcopy(good)
+          bad["views"][0]["frame"] = bad["views"][1]["frame"]
+          try:
+              gate(b,bad)
+          except AssertionError:
+              pass
+          else:
+              raise AssertionError("duplicate view accepted")
+          variants = [dict(planes=v["planes"],points=v["points"],**gate(b,v["score"])) for v in data["variants"]]
+          assert len(variants) == 3
+          eligible = [v for v in variants if v["eligible"]]
+          receipt = dict(source_run=49956900173, tests_passed=6, variants=variants,
+                         best=max(eligible,key=lambda v:v["coverage_gain"],default=None),
+                         production_green=False, geometry_recomputed=False, gpu=False,
+                         next_action="AUTHORIZED_SURFACE_AND_COLOR_CORRECTION" if not eligible else "INDEPENDENT_RENDER")
+          print("CVP_STRICT_VIEW_GATE",json.dumps(receipt),flush=True)
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write("### Strict view gate: "+str(len(eligible))+"/3 candidates eligible\n\n")
+              f.write("Audit tests: 6/6. No source material or checkpoint exported. No production promotion.\n")
+          PY
