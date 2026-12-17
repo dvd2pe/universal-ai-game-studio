@@ -106,14 +106,14 @@ jobs:
               if not remaining:break
               ledger=hashlib.sha256(canonical({"evidence":a,"history":history}).encode()).hexdigest()
               prompt="Choose exactly one allowed audit action. Return JSON with action only. No commands. Prefer COLOR when regressions remain, then RANK, then GATE. "+canonical({"allowed":remaining,"observations":history,"variants":[{"planes":v["planes"],"coverage_gain":v["coverage_gain"],"regressions":len(v["regressions"])} for v in rows]})
-              schema={"type":"object","properties":{"action":{"type":"string","enum":remaining}},"required":["action"],"additionalProperties":False}
-              res=get("/v1/chat/completions",{"messages":[{"role":"user","content":prompt}],"temperature":0,"max_tokens":64,"stream":False,"response_format":{"type":"json_schema","schema":schema}},timeout=90)
-              c=res["choices"][0]
+              # Direct completion with GBNF, independent of chat-template/schema translation.
+              grammar='root ::= '+ ' | '.join(json.dumps(canonical({"action":action})) for action in remaining)
+              res=get("/completion",{"prompt":"<|user|>\n"+prompt+"\n<|assistant|>\n","temperature":0,"n_predict":64,"stream":False,"grammar":grammar,"cache_prompt":True},timeout=90)
               try:
-                  out=json.loads(c["message"]["content"])
-                  assert c["finish_reason"]=="stop" and set(out)=={"action"} and out["action"] in remaining
+                  out=json.loads(res["content"].strip())
+                  assert res.get("stopped_limit") is not True and set(out)=={"action"} and out["action"] in remaining
               except (ValueError,TypeError,KeyError,AssertionError):
-                  print("CVP_EDGE_REJECTED",attempt,flush=True)
+                  print("CVP_EDGE_REJECTED",attempt,canonical({"content_length":len(str(res.get("content",""))),"stop_type":res.get("stop_type"),"stopped_limit":res.get("stopped_limit"),"tokens_predicted":res.get("tokens_predicted")}),flush=True)
                   continue
               action=out["action"]
               obs=worker(action)
