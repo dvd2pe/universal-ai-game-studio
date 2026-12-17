@@ -1,12 +1,6 @@
 name: CVP-R GLM Edge CPU autonomous audit
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/cvp-r-glm-edge-cpu.yml']
-  workflow_run:
-    workflows: ['CVP-R strict per-view replay gate']
-    types: [completed]
-    branches: [qa/gvp-sam-recovery]
+  workflow_dispatch:
 permissions:
   actions: read
   contents: read
@@ -15,7 +9,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   director:
-    if: github.run_attempt == 1 && (github.event_name == 'push' || github.event.workflow_run.conclusion == 'success')
+    if: github.run_attempt == 1 && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     env:
