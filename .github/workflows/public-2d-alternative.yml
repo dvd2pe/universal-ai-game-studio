@@ -1,0 +1,57 @@
+name: Public 2D GLM alternative and falsifier
+on:
+  push:
+    branches: [qa/public-2d-renderer-qualification-20261217]
+    paths: ['public-research/renderer_alternative.py','.github/workflows/public-2d-alternative.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: public-2d-alternative-50074777431
+  cancel-in-progress: false
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: public-research
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/$GITHUB_REPOSITORY/actions/runs/50074777431 --jq '.conclusion+" "+.head_sha' | grep -Fx 'success a8a133b64d6d0143abb0e5bc9c4acd0cd7fbcd87'
+          gh api --allow-escape-sequences repos/$GITHUB_REPOSITORY/actions/jobs/154379512639/logs > "$RUNNER_TEMP/plan.log"
+          gh api --allow-escape-sequences repos/$GITHUB_REPOSITORY/actions/jobs/154380820100/logs > "$RUNNER_TEMP/audit.log"
+          unset GH_TOKEN
+          python3 public-research/renderer_alternative.py "$RUNNER_TEMP/plan.log" "$RUNNER_TEMP/audit.log"
+  audit:
+    needs: compare
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: public-research
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --allow-escape-sequences repos/$GITHUB_REPOSITORY/actions/jobs/154379512639/logs > "$RUNNER_TEMP/plan.log"
+          gh api --allow-escape-sequences repos/$GITHUB_REPOSITORY/actions/jobs/154380820100/logs > "$RUNNER_TEMP/audit.log"
+          job=$(gh api repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs --jq '.jobs[]|select(.name=="compare" and .conclusion=="success")|.id')
+          [[ "$job" =~ ^[0-9]+$ ]]
+          gh api --allow-escape-sequences repos/$GITHUB_REPOSITORY/actions/jobs/$job/logs > "$RUNNER_TEMP/compare.log"
+          unset GH_TOKEN
+          python3 public-research/renderer_alternative.py "$RUNNER_TEMP/plan.log" "$RUNNER_TEMP/audit.log" > "$RUNNER_TEMP/replay"
+          python3 - <<'PY'
+          import json,os,pathlib,re,hashlib
+          p=pathlib.Path(os.environ['RUNNER_TEMP'])
+          rows=re.findall(r'^\S+ PUBLIC_2D_GLM_ALTERNATIVE (\{.*\})\s*$',(p/'compare.log').read_text(),re.M);assert len(rows)==1
+          a=json.loads(rows[0]);b=json.loads((p/'replay').read_text().split(' ',1)[1]);assert a==b
+          assert a['regressions']==0 and a['gameCertified'] is False and a['modelCalls']==0
+          print('PUBLIC_2D_ALTERNATIVE_AUDITED',json.dumps({'sourceRun':a['sourceRun'],'digest':hashlib.sha256(rows[0].encode()).hexdigest(),'scope':a['scope'],'winner':a['winner'],'methods':a['methods'],'after':a['after'],'outlineFalsifiedOnFixture':a['outlineFalsifiedOnFixture'],'gameCertified':False,'modelCalls':0},sort_keys=True),flush=True)
+          PY
