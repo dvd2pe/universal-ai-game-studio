@@ -102,19 +102,32 @@ jobs:
           match_s=time.monotonic()-t
           print("CVP_WORLD_MATCHED",match_s,flush=True)
           t=time.monotonic()
-          recs=pc.incremental_mapping(db,str(frames),str(models),options=pc.IncrementalPipelineOptions(num_threads=2,min_model_size=4))
-          rows=[];best=None
-          for i,r in recs.items():
-              row=dict(model=i,registered=r.num_reg_images(),points3D=r.num_points3D(),mean_reprojection_px=r.compute_mean_reprojection_error())
-              rows.append(row)
-              if row["points3D"]>=100 and (best is None or (row["registered"],row["points3D"],-row["mean_reprojection_px"])>(best["registered"],best["points3D"],-best["mean_reprojection_px"])):best=row
+          # Bounded recovery tournament: retain all successful candidates in memory.
+          # Try exhaustive matching and larger initial feature support only if sequential mapping fails.
+          rows=[];best=None;recs={};attempts=[]
+          for attempt,kind in enumerate(("sequential","exhaustive","exhaustive_single_thread")):
+              if attempt and best is not None and best["registered"]==45:break
+              if attempt==1:
+                  pc.match_exhaustive(db,sift_options=pc.SiftMatchingOptions(num_threads=2),device=pc.Device.cpu)
+              if hasattr(pc,"set_random_seed"):pc.set_random_seed(20261217+attempt)
+              folder=models/str(attempt);folder.mkdir()
+              ts=time.monotonic()
+              trial=pc.incremental_mapping(db,str(frames),str(folder),options=pc.IncrementalPipelineOptions(num_threads=1 if attempt==2 else 2,min_model_size=4))
+              for idx,rec in trial.items():
+                  model_id=len(recs);recs[model_id]=rec
+                  row=dict(model=model_id,attempt=attempt,matching=kind,registered=rec.num_reg_images(),points3D=rec.num_points3D(),mean_reprojection_px=rec.compute_mean_reprojection_error())
+                  rows.append(row)
+                  if row["points3D"]>=100 and (best is None or (row["registered"],row["points3D"],-row["mean_reprojection_px"])>(best["registered"],best["points3D"],-best["mean_reprojection_px"])):best=row
+              attempts.append(dict(attempt=attempt,matching=kind,seconds=time.monotonic()-ts,best_registered=best["registered"] if best else 0))
+              print("CVP_MAPPING_ATTEMPT",json.dumps(attempts[-1]),flush=True)
+          print("CVP_MAPPING_TOURNAMENT",json.dumps(attempts),flush=True)
           report=dict(scope="same source video, same 45 sampled frames and prior static mask; stronger sparse COLMAP configuration; no dense world or metric scale",source_sha256=hashlib.sha256(video).hexdigest(),frames=45,unique_frames=unique,baseline_best_registered=5,baseline_best_points=380,baseline_reprojection_px=.33647622758332196,features=4096,overlap=15,feature_s=feature_s,match_s=match_s,mapping_s=time.monotonic()-t,models=rows,best=best,production_green=False)
           # Coverage and point support must both improve; lower error is not enough.
           report["selector"]={"minimum_points":100,"order":["registered","points3D","negative_reprojection_error"]}
           report["baseline_dominance"]=best is not None and best["registered"]>=5 and best["points3D"]>=380 and best["mean_reprojection_px"]<=.33647622758332196
           # Greater coverage is diagnostic; no independent visual promotion.
           print("CVP_WORLD_RECEIPT",json.dumps(report),flush=True)
-          assert best is not None
+          assert best is not None and best["registered"]==45, "FULL_CAMERA_COVERAGE_NOT_RESTORED"
           r=recs[best["model"]];out=p/"best";out.mkdir();r.write(str(out));r.export_PLY(str(out/"points.ply"))
           import numpy as np
           from scipy.optimize import least_squares
@@ -223,7 +236,7 @@ jobs:
                   scene.add_child(cam)
                   cam.transform=flip*cv_pose*flip
                   cam.fov=rad_to_deg(2.0*atan(490.0/(2.0*float(d.intrinsics[1]))))
-                  assert cam.position.is_finite()
+                  assert(cam.position.is_finite())
                   cameras+=1
               var ok=vertices.size()==d.points.size() and vertices.size()>=100 and cameras==d.cameras.size() and mesh.get_surface_count()==1
               print("CVP_NATIVE_SPARSE_WORLD ",JSON.stringify({"points":vertices.size(),"cameras":cameras,"native_import":ok,"dense_mesh":false,"colliders":false,"visual_ssim":null,"production_green":false}))
