@@ -1,0 +1,157 @@
+name: CVP cached native physics and watchdog
+on:
+  push:
+    branches: [qa/gvp-sam-recovery]
+    paths: ['.github/workflows/cvp-native-surface-physics.yml']
+permissions:
+  contents: write
+  actions: read
+jobs:
+  physics:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Recover authenticated existing surface checkpoint
+        run: |
+          set -euo pipefail
+          python -m pip install -q cryptography
+          python - <<'PY'
+          import os,json,time,base64,hashlib,subprocess
+          from pathlib import Path
+          from cryptography.hazmat.primitives import serialization,hashes
+          from cryptography.hazmat.primitives.asymmetric import rsa,padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          rid=os.environ["GITHUB_RUN_ID"];repo=os.environ["GITHUB_REPOSITORY"];branch="qa/gvp-sam-recovery";root=Path(os.environ["RUNNER_TEMP"])
+          base=f"repos/{repo}/contents/qa/gvp-handoff/"
+          def put(name,data):
+              body=json.dumps(dict(branch=branch,message="[skip ci] ephemeral native physics key "+rid,content=base64.b64encode(data).decode())).encode()
+              subprocess.run(["gh","api","--method","PUT",base+name,"--input","-"],input=body,check=True,stdout=subprocess.DEVNULL,timeout=20)
+          def get(name):
+              r=subprocess.run(["gh","api",base+name+"?ref="+branch],capture_output=True,timeout=15)
+              if r.returncode:return None
+              return base64.b64decode(json.loads(r.stdout)["content"])
+          key=rsa.generate_private_key(public_exponent=65537,key_size=3072)
+          put(rid+"-physics-public.pem",key.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo))
+          deadline=time.monotonic()+180
+          while time.monotonic()<deadline:
+              b=get(rid+"-physics-envelope.json")
+              if b:break
+              time.sleep(2)
+          else:raise SystemExit("HANDOFF_TIMEOUT")
+          e=json.loads(b);wrap=key.decrypt(base64.b64decode(e["key"]),padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+          c=json.loads(AESGCM(wrap).decrypt(base64.b64decode(e["nonce"]),base64.b64decode(e["data"]),rid.encode()))
+          assert c["run_id"]==rid and time.time()<c["expires"]
+          source=json.loads(get("49954171657-surface-envelope.json"))
+          ct=base64.b64decode(source["data"])
+          assert hashlib.sha256(ct).hexdigest()==source["sha256"]=="886098ddb194ced6c4df1cfd28fba8219ffe01537a8648dd069ef590ee929785"
+          plain=AESGCM(base64.b64decode(c["result_key"])).decrypt(base64.b64decode(source["nonce"]),ct,b"49954171657-surface")
+          assert hashlib.sha256(plain).hexdigest()=="015ab4d5781462640a1e977907c94c8bd5e4c6fdc2f37d0beedebd6806080623"
+          d=json.loads(plain);assert len(d["mesh"]["faces"])==1462 and len(d["mesh"]["vertices"])==1015
+          (root/"surface.json").write_bytes(plain)
+          print("CVP_PHYSICS_CACHE_HIT",json.dumps(dict(triangles=1462,vertices=1015,remapping=False,remeshing=False)),flush=True)
+          PY
+      - name: Run real native physics contact probes and watchdog
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 1 https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip -o godot.zip
+          echo "02ec53d1cc7dbb9cc6355393c61b9ab43d1244751a124f10248a4802830788cd  godot.zip" | sha256sum -c
+          unzip -q godot.zip
+          mkdir -p physicsqa
+          cp surface.json physicsqa/
+          printf 'config_version=5\n[application]\nconfig/name="NativeSurfacePhysics"\n[physics]\ncommon/physics_ticks_per_second=60\n[rendering]\nrenderer/rendering_method="gl_compatibility"\n' > physicsqa/project.godot
+          cat > physicsqa/test.gd <<'GD'
+          extends SceneTree
+          func _initialize():
+              call_deferred("test")
+          func test():
+              var d=JSON.parse_string(FileAccess.get_file_as_string("res://surface.json"))
+              var v=PackedVector3Array()
+              var f=PackedInt32Array()
+              for p in d.mesh.vertices:
+                  v.append(Vector3(p[0],-p[1],-p[2]))
+              for t in d.mesh.faces:
+                  for j in t:
+                      f.append(int(j))
+              var arrays=[]
+              arrays.resize(Mesh.ARRAY_MAX)
+              arrays[Mesh.ARRAY_VERTEX]=v
+              arrays[Mesh.ARRAY_INDEX]=f
+              var m=ArrayMesh.new()
+              m.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays)
+              var body=StaticBody3D.new()
+              var shape=CollisionShape3D.new()
+              var collider=m.create_trimesh_shape()
+              collider.backface_collision=true
+              shape.shape=collider
+              body.add_child(shape)
+              root.add_child(body)
+              var actor=CharacterBody3D.new()
+              var actor_shape=CollisionShape3D.new()
+              var sphere=SphereShape3D.new()
+              sphere.radius=0.0005
+              actor_shape.shape=sphere
+              actor.add_child(actor_shape)
+              actor.collision_layer=2
+              actor.collision_mask=1
+              root.add_child(actor)
+              await physics_frame
+              await physics_frame
+              var space=body.get_world_3d().direct_space_state
+              var rays=0
+              var hits=0
+              var sweeps=0
+              var contacts=0
+              var max_error=0.0
+              for i in range(64):
+                  var j=int(i*1462/64)*3
+                  var a=v[f[j]]
+                  var b=v[f[j+1]]
+                  var c=v[f[j+2]]
+                  var n=(b-a).cross(c-a)
+                  if n.length()<0.00000001:
+                      continue
+                  n=n.normalized()
+                  var center=(a+b+c)/3.0
+                  var q=PhysicsRayQueryParameters3D.create(center+n*0.004,center-n*0.004,1)
+                  q.hit_back_faces=true
+                  rays+=1
+                  var hit=space.intersect_ray(q)
+                  if not hit.is_empty():
+                      var error=float(hit.position.distance_to(center))
+                      max_error=max(max_error,error)
+                      if hit.collider==body and error<=0.00401:
+                          hits+=1
+                  actor.global_position=center+n*0.004
+                  await physics_frame
+                  sweeps+=1
+                  var motion=actor.move_and_collide(-n*0.008,true,0.00001,true)
+                  if motion!=null and motion.get_collider()==body:
+                      contacts+=1
+              var ok=rays>=60 and hits>=int(ceil(rays*0.95)) and contacts>=int(ceil(sweeps*0.9))
+              print("CVP_REAL_PHYSICS ",JSON.stringify({"triangles":1462,"ray_probes":rays,"ray_hits":hits,"sweep_probes":sweeps,"sweep_contacts":contacts,"max_ray_error_relative_units":max_error,"pass":ok,"metric_scale":false,"gameplay_verified":false,"production_green":false}))
+              quit(0 if ok else 4)
+          GD
+          python - <<'PY'
+          import os,subprocess,time,signal,json
+          def watched(args,deadline):
+              started=time.monotonic()
+              p=subprocess.Popen(args,start_new_session=True)
+              while p.poll() is None:
+                  if time.monotonic()-started>deadline:
+                      os.killpg(p.pid,signal.SIGKILL);p.wait()
+                      return "TIMEOUT",time.monotonic()-started
+                  time.sleep(2)
+              return str(p.returncode),time.monotonic()-started
+          status,elapsed=watched(["python","-c","import time; time.sleep(60)"],3)
+          assert status=="TIMEOUT" and elapsed<8
+          print("CVP_NATIVE_WATCHDOG",json.dumps(dict(poll_seconds=2,deadline_seconds=3,killed_stalled_process=True,observed_seconds=elapsed)),flush=True)
+          status,elapsed=watched(["./Godot_v4.5.1-stable_linux.x86_64","--headless","--path","physicsqa","--script","test.gd"],60)
+          print("CVP_NATIVE_PHYSICS_EXIT",status,elapsed,flush=True)
+          assert status=="0"
+          PY
+      - name: Remove private runtime geometry
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/physicsqa" "$RUNNER_TEMP/surface.json"
