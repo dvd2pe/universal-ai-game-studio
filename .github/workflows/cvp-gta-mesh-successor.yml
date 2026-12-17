@@ -120,11 +120,17 @@ jobs:
               if len(m.triangles)<10:continue
               v=np.asarray(m.vertices);f=np.asarray(m.triangles)
               centers=v[f].mean(axis=1)
+              # Remove unsupported triangles before scoring, never relax the support gate.
+              rejected=int(np.sum(cKDTree(p[train]).query(centers,k=1)[0]>threshold))
+              m.remove_triangles_by_mask(cKDTree(p[train]).query(centers,k=1)[0]>threshold)
+              m.remove_unreferenced_vertices()
+              if len(m.triangles)<10:continue
+              v=np.asarray(m.vertices);f=np.asarray(m.triangles);centers=v[f].mean(axis=1)
               # Coverage by actual triangle distance, and geometric support by training points.
               scene=o3d.t.geometry.RaycastingScene();scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(m))
               dd=scene.compute_distance(o3d.core.Tensor(p[hold].astype(np.float32))).numpy()
               support=cKDTree(p[train]).query(centers,k=1)[0]
-              row=dict(radius_multiplier=mul,vertices=len(v),triangles=len(f),coverage=float(np.mean(dd<=threshold)),holdout_median=float(np.median(dd)),unsupported_triangles=int(np.sum(support>threshold)),seconds=time.monotonic()-st)
+              row=dict(radius_multiplier=mul,vertices=len(v),triangles=len(f),coverage=float(np.mean(dd<=threshold)),holdout_median=float(np.median(dd)),unsupported_triangles=int(np.sum(support>threshold)),removed_unsupported_triangles=rejected,seconds=time.monotonic()-st)
               rows.append(row);print("CVP_SURFACE_CANDIDATE",json.dumps(row),flush=True)
               if row["unsupported_triangles"]==0 and (best is None or (row["coverage"],-row["holdout_median"])>(best["coverage"],-best["holdout_median"])):best=row;bm=m
           assert best is not None,"NO_SUPPORTED_SURFACE"
@@ -193,6 +199,10 @@ jobs:
           pub=key.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo)
           req("-surface-consumer.pem",dict(message="[skip ci] ephemeral surface consumer "+rid,branch=branch,content=enc(pub)))
           for i in range(240):
+              if i%5==0:
+                  jobs_url="https://api.github.com/repos/"+os.environ["GITHUB_REPOSITORY"]+"/actions/runs/"+rid+"/jobs"
+                  with urllib.request.urlopen(urllib.request.Request(jobs_url,headers=headers),timeout=15) as f:jobs=json.load(f)["jobs"]
+                  if any(j["name"]=="mesh" and j["status"]=="completed" and j["conclusion"]!="success" for j in jobs):raise SystemExit("PRODUCER_FAILED_STOP_WITHOUT_WAITING")
               try:
                   d=req("-surface-envelope.json?ref="+urllib.parse.quote(branch,safe=""));break
               except urllib.error.HTTPError as ex:
