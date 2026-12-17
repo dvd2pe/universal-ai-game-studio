@@ -1,0 +1,215 @@
+name: OMEGA bounded solver authenticated deployed transport
+on:
+  push:
+    branches: [qa/modal-auth-preflight-20261214]
+    paths: ['.github/workflows/cvp-omega-solver-live.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: public-market-research-model-priority
+  cancel-in-progress: false
+jobs:
+  stage1:
+    if: github.repository == 'dvd2pe/universal-ai-game-studio' && github.run_attempt == 1 && github.ref == 'refs/heads/qa/modal-auth-preflight-20261214'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: public-research
+      - name: Verify pinned public solver source
+        run: |
+          set -euo pipefail
+          test "$(git hash-object public-research/omega_problem_solver.py)" = 123b0fa4c2fe205ed92bde94924884ad695307e7
+          test "$(git hash-object public-research/omega_solver_modal.py)" = b8e980f06552cc58fc737ec8f5c9d113c356aea0
+          python3 -m py_compile public-research/omega_problem_solver.py public-research/omega_solver_modal.py public-research/omega_solver_client.py
+      - name: Check existing workspace and bounded compute admission
+        run: |
+          set -euo pipefail
+          python3 -m pip install -q modal==1.7.0
+          python3 - <<'PY'
+          import modal,json
+          from decimal import Decimal as D
+          w=modal.Workspace.from_context();w.hydrate()
+          assert (w.name() if callable(w.name) else w.name)=="davideit"
+          b=w.billing.summary();m,v=D(str(b.metered_cost)),D(str(b.billed_cost))
+          estimate=D("6.389")*D(420)/D(3600)
+          allowed=all(x.is_finite() and x>=0 for x in (m,v)) and v==0 and m+estimate<=D("15.45")
+          print("OMEGA_SOLVER_COMPUTE_ADMISSION",json.dumps({"allowed":allowed,"maximumActiveEstimateUSD":str(estimate.quantize(D(".0001"))),"hardLimitVerified":False}),flush=True)
+          if not allowed:raise SystemExit("EXISTING_CREDIT_GUARD_HOLD")
+          PY
+      - name: Deploy private authenticated compute function without web endpoint
+        run: |
+          set -euo pipefail
+          cd public-research
+          timeout 150s modal deploy omega_solver_modal.py
+      - name: Invoke deployed function and execute crash recovery QA
+        run: |
+          set -euo pipefail
+          python3 public-research/omega_solver_client.py 1 "$RUNNER_TEMP/stage.json"
+  stage2:
+    needs: stage1
+    if: github.repository == 'dvd2pe/universal-ai-game-studio' && github.run_attempt == 1 && github.ref == 'refs/heads/qa/modal-auth-preflight-20261214'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: public-research
+      - name: Verify pinned public solver source
+        run: |
+          set -euo pipefail
+          test "$(git hash-object public-research/omega_problem_solver.py)" = 123b0fa4c2fe205ed92bde94924884ad695307e7
+          test "$(git hash-object public-research/omega_solver_modal.py)" = b8e980f06552cc58fc737ec8f5c9d113c356aea0
+          python3 -m py_compile public-research/omega_problem_solver.py public-research/omega_solver_modal.py public-research/omega_solver_client.py
+      - name: Restore audited previous stage from GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          job=$(gh api repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs --jq '.jobs[]|select(.name=="stage1" and .conclusion=="success")|.id')
+          [[ "$job" =~ ^[0-9]+$ ]]
+          gh api --allow-escape-sequences repos/$GITHUB_REPOSITORY/actions/jobs/$job/logs > "$RUNNER_TEMP/parent.log"
+          unset GH_TOKEN
+          PYTHONPATH=public-research python3 - <<'PY'
+          import json,re,os,pathlib
+          import omega_problem_solver as s
+          d=pathlib.Path(os.environ["RUNNER_TEMP"])
+          rows=re.findall(r'^\S+ OMEGA_SOLVER_STAGE (\{.*\})\s*$',(d/"parent.log").read_text(),re.M)
+          assert len(rows)==1
+          r=json.loads(rows[0]);assert r["stage"]==1 and r["productionCertified"] is False
+          assert s.digest(r["state"])==r["stateDigest"]
+          for k,v in r["state"].items():s.audit(int(k),v)
+          (d/"prior.json").write_text(s.canonical(r["state"]))
+          PY
+      - name: Check existing workspace and bounded compute admission
+        run: |
+          set -euo pipefail
+          python3 -m pip install -q modal==1.7.0
+          python3 - <<'PY'
+          import modal,json
+          from decimal import Decimal as D
+          w=modal.Workspace.from_context();w.hydrate()
+          assert (w.name() if callable(w.name) else w.name)=="davideit"
+          b=w.billing.summary();m,v=D(str(b.metered_cost)),D(str(b.billed_cost))
+          estimate=D("6.389")*D(420)/D(3600)
+          allowed=all(x.is_finite() and x>=0 for x in (m,v)) and v==0 and m+estimate<=D("15.45")
+          print("OMEGA_SOLVER_COMPUTE_ADMISSION",json.dumps({"allowed":allowed,"maximumActiveEstimateUSD":str(estimate.quantize(D(".0001"))),"hardLimitVerified":False}),flush=True)
+          if not allowed:raise SystemExit("EXISTING_CREDIT_GUARD_HOLD")
+          PY
+      - name: Invoke deployed function and execute crash recovery QA
+        run: |
+          set -euo pipefail
+          python3 public-research/omega_solver_client.py 2 "$RUNNER_TEMP/stage.json" "$RUNNER_TEMP/prior.json"
+  stage3:
+    needs: stage2
+    if: github.repository == 'dvd2pe/universal-ai-game-studio' && github.run_attempt == 1 && github.ref == 'refs/heads/qa/modal-auth-preflight-20261214'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: public-research
+      - name: Verify pinned public solver source
+        run: |
+          set -euo pipefail
+          test "$(git hash-object public-research/omega_problem_solver.py)" = 123b0fa4c2fe205ed92bde94924884ad695307e7
+          test "$(git hash-object public-research/omega_solver_modal.py)" = b8e980f06552cc58fc737ec8f5c9d113c356aea0
+          python3 -m py_compile public-research/omega_problem_solver.py public-research/omega_solver_modal.py public-research/omega_solver_client.py
+      - name: Restore audited previous stage from GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          job=$(gh api repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs --jq '.jobs[]|select(.name=="stage2" and .conclusion=="success")|.id')
+          [[ "$job" =~ ^[0-9]+$ ]]
+          gh api --allow-escape-sequences repos/$GITHUB_REPOSITORY/actions/jobs/$job/logs > "$RUNNER_TEMP/parent.log"
+          unset GH_TOKEN
+          PYTHONPATH=public-research python3 - <<'PY'
+          import json,re,os,pathlib
+          import omega_problem_solver as s
+          d=pathlib.Path(os.environ["RUNNER_TEMP"])
+          rows=re.findall(r'^\S+ OMEGA_SOLVER_STAGE (\{.*\})\s*$',(d/"parent.log").read_text(),re.M)
+          assert len(rows)==1
+          r=json.loads(rows[0]);assert r["stage"]==2 and r["productionCertified"] is False
+          assert s.digest(r["state"])==r["stateDigest"]
+          for k,v in r["state"].items():s.audit(int(k),v)
+          (d/"prior.json").write_text(s.canonical(r["state"]))
+          PY
+      - name: Check existing workspace and bounded compute admission
+        run: |
+          set -euo pipefail
+          python3 -m pip install -q modal==1.7.0
+          python3 - <<'PY'
+          import modal,json
+          from decimal import Decimal as D
+          w=modal.Workspace.from_context();w.hydrate()
+          assert (w.name() if callable(w.name) else w.name)=="davideit"
+          b=w.billing.summary();m,v=D(str(b.metered_cost)),D(str(b.billed_cost))
+          estimate=D("6.389")*D(420)/D(3600)
+          allowed=all(x.is_finite() and x>=0 for x in (m,v)) and v==0 and m+estimate<=D("15.45")
+          print("OMEGA_SOLVER_COMPUTE_ADMISSION",json.dumps({"allowed":allowed,"maximumActiveEstimateUSD":str(estimate.quantize(D(".0001"))),"hardLimitVerified":False}),flush=True)
+          if not allowed:raise SystemExit("EXISTING_CREDIT_GUARD_HOLD")
+          PY
+      - name: Invoke deployed function and execute crash recovery QA
+        run: |
+          set -euo pipefail
+          python3 public-research/omega_solver_client.py 3 "$RUNNER_TEMP/stage.json" "$RUNNER_TEMP/prior.json"
+  audit:
+    needs: [stage1,stage2,stage3]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: public-research
+      - name: Verify pinned public solver source
+        run: |
+          set -euo pipefail
+          test "$(git hash-object public-research/omega_problem_solver.py)" = 123b0fa4c2fe205ed92bde94924884ad695307e7
+          test "$(git hash-object public-research/omega_solver_modal.py)" = b8e980f06552cc58fc737ec8f5c9d113c356aea0
+          python3 -m py_compile public-research/omega_problem_solver.py public-research/omega_solver_modal.py public-research/omega_solver_client.py
+      - name: Independent cold replay of all nine histories across runner stages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for i in 1 2 3; do
+            job=$(gh api repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs --jq ".jobs[]|select(.name==\"stage$i\" and .conclusion==\"success\")|.id")
+            [[ "$job" =~ ^[0-9]+$ ]]
+            gh api --allow-escape-sequences repos/$GITHUB_REPOSITORY/actions/jobs/$job/logs > "$RUNNER_TEMP/stage$i.log"
+          done
+          unset GH_TOKEN
+          PYTHONPATH=public-research python3 - <<'PY'
+          import json,re,os,pathlib
+          import omega_problem_solver as s
+          d=pathlib.Path(os.environ["RUNNER_TEMP"]);state={};calls=0
+          for i in (1,2,3):
+              rows=re.findall(r'^\S+ OMEGA_SOLVER_STAGE (\{.*\})\s*$',(d/f"stage{i}.log").read_text(),re.M)
+              assert len(rows)==1
+              r=json.loads(rows[0]);assert r["stage"]==i and r["parentDigest"]==s.digest(state) and r["productionCertified"] is False
+              assert r["stateDigest"]==s.digest(r["state"])
+              for k,h in state.items():assert r["state"][k][:len(h)]==h
+              for k,h in r["state"].items():s.audit(int(k),h)
+              mr=r["modelReceipt"];assert mr["model"]==s.MODEL and mr["revision"]==s.REV and mr["gpu"]=="H200" and mr["modelCalls"]==6
+              for v in mr["results"]:
+                  h=r["state"][str(v["slot"])]
+                  assert h[-1]["requestDigest"]==v["requestDigest"] and h[-1]["proposal"]==v["proposal"]
+              calls+=mr["modelCalls"];state=r["state"]
+          assert set(state)==set(map(str,range(1,10))) and all(len(h)==2 for h in state.values()) and calls==18
+          print("OMEGA_SOLVER_FINAL_AUDIT",s.canonical({"scope":"PUBLIC_SYNTHETIC_REAL_PROCESS_QA_ONLY","slots":9,"decisions":18,"replayed":18,"distinctRunnerStages":3,"modelCalls":calls,"bestPassed":{k:h[-1]["bestPassed"] for k,h in state.items()},"stateDigest":s.digest(state),"productionCertified":False,"productionCycles":0}),flush=True)
+          PY
