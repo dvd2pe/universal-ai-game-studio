@@ -100,25 +100,11 @@ jobs:
                           except subprocess.TimeoutExpired:p.kill();p.wait()
           @app.local_entrypoint()
           def main():
-              rows=re.findall(r'^\S+ PUBLIC_2D_FEEDBACK_AUDITED (\{.*\})\s*
-              print("PUBLIC_2D_NEXT_HYPOTHESIS",json.dumps(result,sort_keys=True,allow_nan=False),flush=True)
-          PY
-          # Refuse a new run if the original guard no longer allows it.
-          python3 - <<'PY'
-          import modal
-          from decimal import Decimal as D
-          w=modal.Workspace.from_context();w.hydrate();s=w.billing.summary()
-          assert D(str(s.billed_cost))==0 and D(str(s.metered_cost))+D("6.389")*D(420)/D(3600)<=D("15.45")
-          PY
-          timeout 510s modal run /tmp/research_priority.py
-      - name: Explicit no-spend fallback
-        if: steps.budget.outputs.allowed != 'true'
-        run: echo PUBLIC_MODEL_PRIORITY_CREDIT_GUARD
-,(Path(os.environ['RUNNER_TEMP'])/'previous-audit.log').read_text(),re.M)
+              rows=re.findall(r'^\S+ PUBLIC_2D_FEEDBACK_AUDITED (\{.*\})\s*$',(Path(os.environ['RUNNER_TEMP'])/'previous-audit.log').read_text(),re.M)
               assert len(rows)==1
               f=json.loads(rows[0]);assert f['resultSha256']=='ffa3718812bd3dc41b4759ada819304348b3e744febefed2da4eb02538dc6572' and f['scope']=='PUBLIC_SYNTHETIC_ONLY' and f['regressions']==0 and f['gameCertified'] is False
               result=propose.remote({k:f[k] for k in ('baseline','after','trials','resultSha256')})
-              print("PUBLIC_2D_RENDERER_PRIORITY",json.dumps(result,sort_keys=True,allow_nan=False),flush=True)
+              print("PUBLIC_2D_NEXT_HYPOTHESIS",json.dumps(result,sort_keys=True,allow_nan=False),flush=True)
           PY
           # Refuse a new run if the original guard no longer allows it.
           python3 - <<'PY'
