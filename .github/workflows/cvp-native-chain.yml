@@ -1,0 +1,264 @@
+name: CVP authenticated native successor chain
+run-name: CVP native chain ${{ inputs.parent || 'seed' }} ${{ inputs.phase || 'produce' }}
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/cvp-native-chain.yml']
+  workflow_dispatch:
+    inputs:
+      parent:
+        required: true
+        type: string
+      phase:
+        required: true
+        type: string
+permissions:
+  actions: write
+  contents: write
+jobs:
+  chain:
+    if: github.ref_name == 'main' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PHASE: ${{ inputs.phase || 'produce' }}
+      PARENT: ${{ inputs.parent }}
+    steps:
+      - name: Recover seed or authenticated predecessor and dispatch native successor
+        run: |
+          set -euo pipefail
+          python -m pip install -q cryptography numpy
+          python - <<'PY'
+          import os,json,time,base64,hashlib,subprocess,re,sys
+          from pathlib import Path
+          import numpy as np
+          from cryptography.hazmat.primitives import serialization,hashes
+          from cryptography.hazmat.primitives.asymmetric import rsa,padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          rid=os.environ["GITHUB_RUN_ID"];repo=os.environ["GITHUB_REPOSITORY"];phase=os.environ["PHASE"];parent=os.environ["PARENT"];root=Path(os.environ["RUNNER_TEMP"])
+          assert rid.isdigit() and phase in ("produce","consume")
+          assert (phase=="produce" and os.environ["GITHUB_EVENT_NAME"]=="push") or (phase=="consume" and os.environ["GITHUB_EVENT_NAME"]=="workflow_dispatch" and parent.isdigit())
+          assert os.environ["GITHUB_REF_NAME"]=="main"
+          enc=lambda x:base64.b64encode(x).decode()
+          sha=lambda x:hashlib.sha256(x).hexdigest()
+          def run(args,data=None):
+              return subprocess.run(args,input=data,capture_output=True,timeout=25)
+          def api(path):
+              r=run(["gh","api",path]);r.check_returncode();return json.loads(r.stdout)
+          def get(path,branch="main"):
+              r=run(["gh","api",f"repos/{repo}/contents/{path}?ref={branch}"])
+              if r.returncode:
+                  if b"404" in r.stderr:return None
+                  raise RuntimeError("CONTENT_API_FAILED")
+              return base64.b64decode(json.loads(r.stdout)["content"])
+          def put(path,data):
+              r=run(["gh","api","--method","PUT",f"repos/{repo}/contents/{path}","--input","-"],json.dumps(dict(branch="main",message="[skip ci] CVP authenticated native chain "+rid,content=enc(data))).encode());r.check_returncode()
+          prefix="qa/cvp-native-chain/"
+          def getrun(i):return api(f"repos/{repo}/actions/runs/{i}")
+          def workflow_blob(commit):
+              return api(f"repos/{repo}/contents/.github/workflows/cvp-native-chain.yml?ref={commit}")["sha"]
+          def verify_run(i,event):
+              r=getrun(i)
+              assert r["head_repository"]["full_name"]==repo and r["head_branch"]=="main" and r["path"]==".github/workflows/cvp-native-chain.yml" and r["event"]==event and r["run_attempt"]==1
+              assert workflow_blob(r["head_sha"])==workflow_blob(os.environ["GITHUB_SHA"])
+              return r
+          def wait_file(path,seconds=180):
+              until=time.monotonic()+seconds
+              while time.monotonic()<until:
+                  d=get(path)
+                  if d:return d
+                  time.sleep(2)
+              raise TimeoutError("HANDOFF_TIMEOUT")
+          def pubbytes(k):return k.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo)
+          oaep=lambda:padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None)
+          def open_envelope(key,e,aad):
+              k=key.decrypt(base64.b64decode(e["key"]),oaep())
+              return AESGCM(k).decrypt(base64.b64decode(e["nonce"]),base64.b64decode(e["data"]),aad)
+          if phase=="produce":
+              verify_run(rid,"push")
+              key=rsa.generate_private_key(public_exponent=65537,key_size=3072)
+              put(prefix+rid+"-seed-public.pem",pubbytes(key))
+              e=json.loads(wait_file(prefix+rid+"-seed-envelope.json"))
+              c=json.loads(open_envelope(key,e,rid.encode()))
+              assert c["run_id"]==rid and time.time()<c["expires"]
+              source=json.loads(get("qa/gvp-handoff/49954171657-surface-envelope.json","qa/gvp-sam-recovery"))
+              ct=base64.b64decode(source["data"])
+              assert sha(ct)==source["sha256"]=="886098ddb194ced6c4df1cfd28fba8219ffe01537a8648dd069ef590ee929785"
+              plain=AESGCM(base64.b64decode(c["result_key"])).decrypt(base64.b64decode(source["nonce"]),ct,b"49954171657-surface")
+              assert sha(plain)=="015ab4d5781462640a1e977907c94c8bd5e4c6fdc2f37d0beedebd6806080623"
+              d=json.loads(plain);v=np.asarray(d["mesh"]["vertices"],dtype=float);f=np.asarray(d["mesh"]["faces"],dtype=int)
+              assert v.shape==(1015,3) and f.shape==(1462,3) and np.isfinite(v).all() and f.min()>=0 and f.max()<len(v)
+              # Actual topology audit: manifold boundaries, degeneracy and connected components.
+              start=time.monotonic()
+              edges=np.sort(np.concatenate([f[:,[0,1]],f[:,[1,2]],f[:,[0,2]]]),axis=1)
+              _,counts=np.unique(edges,axis=0,return_counts=True)
+              area=np.linalg.norm(np.cross(v[f[:,1]]-v[f[:,0]],v[f[:,2]]-v[f[:,0]]),axis=1)/2
+              roots=list(range(len(v)))
+              def find(x):
+                  while roots[x]!=x:roots[x]=roots[roots[x]];x=roots[x]
+                  return x
+              for a,b in edges:
+                  roots[find(int(a))]=find(int(b))
+              components={}
+              for a in range(len(v)):
+                  r=find(a);components[r]=components.get(r,0)+1
+              report=dict(scope="actual sparse GTA surface topology",source_mesh_sha256=sha(plain),vertices=len(v),triangles=len(f),degenerate_triangles=int(np.sum(area<=1e-14)),boundary_edges=int(np.sum(counts==1)),nonmanifold_edges=int(np.sum(counts>2)),components=len(components),largest_component_vertices=max(components.values()),seconds=time.monotonic()-start,production_green=False)
+              assert report["degenerate_triangles"]==0
+              print("CVP_CHAIN_TOPOLOGY",json.dumps(report),flush=True)
+              # Dispatch exactly one successor, not a schedule or loop.
+              r=run(["gh","workflow","run","cvp-native-chain.yml","--repo",repo,"--ref","main","-f","parent="+rid,"-f","phase=consume"]);r.check_returncode()
+              until=time.monotonic()+150;child=None
+              while time.monotonic()<until:
+                  candidates=api(f"repos/{repo}/actions/workflows/cvp-native-chain.yml/runs?event=workflow_dispatch&branch=main&per_page=20")["workflow_runs"]
+                  matching=[r for r in candidates if r["display_title"]=="CVP native chain "+rid+" consume"]
+                  if len(matching)>1:raise RuntimeError("DUPLICATE_SUCCESSOR")
+                  if matching:child=str(matching[0]["id"]);break
+                  time.sleep(2)
+              assert child and child!=rid
+              verify_run(child,"workflow_dispatch")
+              # Only the registered, repository-owned child receives a one-time envelope.
+              reg=json.loads(wait_file(prefix+child+"-consumer-key.json",150))
+              assert reg["parent"]==rid and reg["child"]==child and reg["workflow_blob"]==workflow_blob(os.environ["GITHUB_SHA"])
+              pub=serialization.load_pem_public_key(base64.b64decode(reg["public_key"]))
+              assert isinstance(pub,rsa.RSAPublicKey) and pub.key_size==3072
+              k=AESGCM.generate_key(bit_length=256);nonce=os.urandom(12)
+              data=json.dumps(dict(mesh=d["mesh"],report=report,parent=rid,child=child),separators=(",",":"),allow_nan=False).encode()
+              aad=(rid+":"+child+":native-surface").encode()
+              ct=AESGCM(k).encrypt(nonce,data,aad)
+              envelope=dict(parent=rid,child=child,key=enc(pub.encrypt(k,oaep())),nonce=enc(nonce),data=enc(ct),sha256=sha(ct),plain_sha256=sha(data))
+              put(prefix+child+"-surface-envelope.json",json.dumps(envelope,separators=(",",":")).encode())
+              receipt=dict(parent=rid,child=child,workflow_blob=workflow_blob(os.environ["GITHUB_SHA"]),ciphertext_sha256=sha(ct),payload_sha256=sha(data),topology=report,model_calls=0,production_green=False)
+              put(prefix+rid+"-producer-receipt.json",json.dumps(receipt,sort_keys=True).encode())
+              print("CVP_CHAIN_DISPATCHED",json.dumps(receipt),flush=True)
+          else:
+              verify_run(rid,"workflow_dispatch")
+              verify_run(parent,"push")
+              key=rsa.generate_private_key(public_exponent=65537,key_size=3072)
+              put(prefix+rid+"-consumer-key.json",json.dumps(dict(parent=parent,child=rid,workflow_blob=workflow_blob(os.environ["GITHUB_SHA"]),public_key=enc(pubbytes(key)))).encode())
+              e=json.loads(wait_file(prefix+rid+"-surface-envelope.json",240))
+              assert e["parent"]==parent and e["child"]==rid and sha(base64.b64decode(e["data"]))==e["sha256"]
+              data=open_envelope(key,e,(parent+":"+rid+":native-surface").encode())
+              assert sha(data)==e["plain_sha256"]
+              receipt=json.loads(wait_file(prefix+parent+"-producer-receipt.json",60))
+              assert receipt["parent"]==parent and receipt["child"]==rid and receipt["payload_sha256"]==sha(data) and receipt["ciphertext_sha256"]==e["sha256"]
+              until=time.monotonic()+60
+              while time.monotonic()<until:
+                  p=verify_run(parent,"push")
+                  if p["status"]=="completed":break
+                  time.sleep(2)
+              assert p["status"]=="completed" and p["conclusion"]=="success"
+              d=json.loads(data);assert d["parent"]==parent and d["child"]==rid and d["report"]==receipt["topology"]
+              (root/"surface.json").write_text(json.dumps(d,separators=(",",":")))
+              print("CVP_CHAIN_CONSUMER_AUTHENTICATED",json.dumps(dict(parent=parent,child=rid,sha256=sha(data),manual_handoff=False)),flush=True)
+          PY
+      - name: Native successor stress test across actual mesh
+        if: env.PHASE == 'consume'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 1 https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip -o godot.zip
+          echo "02ec53d1cc7dbb9cc6355393c61b9ab43d1244751a124f10248a4802830788cd  godot.zip" | sha256sum -c
+          unzip -q godot.zip
+          mkdir -p stress
+          cp surface.json stress/
+          printf 'config_version=5\n[application]\nconfig/name="CVPChainStress"\n[physics]\ncommon/physics_ticks_per_second=60\n[rendering]\nrenderer/rendering_method="gl_compatibility"\n' > stress/project.godot
+          cat > stress/test.gd <<'GD'
+          extends SceneTree
+          func _initialize():
+              call_deferred("test")
+          func test():
+              var d=JSON.parse_string(FileAccess.get_file_as_string("res://surface.json"))
+              var v=PackedVector3Array()
+              var f=PackedInt32Array()
+              for p in d.mesh.vertices:
+                  v.append(Vector3(p[0],-p[1],-p[2])*100.0)
+              for t in d.mesh.faces:
+                  for j in t:
+                      f.append(int(j))
+              var arrays=[]
+              arrays.resize(Mesh.ARRAY_MAX)
+              arrays[Mesh.ARRAY_VERTEX]=v
+              arrays[Mesh.ARRAY_INDEX]=f
+              var m=ArrayMesh.new()
+              m.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays)
+              var body=StaticBody3D.new()
+              var shape=CollisionShape3D.new()
+              var collider=m.create_trimesh_shape()
+              collider.backface_collision=true
+              shape.shape=collider
+              body.add_child(shape)
+              root.add_child(body)
+              var actor=CharacterBody3D.new()
+              var actor_shape=CollisionShape3D.new()
+              var sphere=SphereShape3D.new()
+              sphere.radius=0.05
+              actor_shape.shape=sphere
+              actor.add_child(actor_shape)
+              actor.collision_layer=2
+              actor.collision_mask=1
+              root.add_child(actor)
+              await physics_frame
+              await physics_frame
+              var space=body.get_world_3d().direct_space_state
+              var rays=0
+              var hits=0
+              var sweeps=0
+              var contacts=0
+              var misses=[]
+              # Every triangle rather than the previous 64 sampled triangles.
+              for i in range(f.size()/3):
+                  var j=i*3
+                  var a=v[f[j]]
+                  var b=v[f[j+1]]
+                  var c=v[f[j+2]]
+                  var n=(b-a).cross(c-a)
+                  if n.length()<0.0001:
+                      continue
+                  n=n.normalized()
+                  var center=(a+b+c)/3.0
+                  var ray_ok=false
+                  var sweep_ok=false
+                  for side in [1.0,-1.0]:
+                      var direction=n*side
+                      var q=PhysicsRayQueryParameters3D.create(center+direction*0.4,center-direction*0.4,1)
+                      q.hit_back_faces=true
+                      var hit=space.intersect_ray(q)
+                      if not hit.is_empty():
+                          if hit.collider==body and hit.position.distance_to(center)<=0.401:
+                              ray_ok=true
+                      var params=PhysicsTestMotionParameters3D.new()
+                      params.from=Transform3D(Basis.IDENTITY,center+direction*0.4)
+                      params.motion=-direction*0.8
+                      params.margin=0.001
+                      params.recovery_as_collision=true
+                      var result=PhysicsTestMotionResult3D.new()
+                      if PhysicsServer3D.body_test_motion(actor.get_rid(),params,result):
+                          if result.get_collider()==body:
+                              sweep_ok=true
+                  rays+=1
+                  sweeps+=1
+                  if ray_ok:
+                      hits+=1
+                  if sweep_ok:
+                      contacts+=1
+                  if not ray_ok or not sweep_ok:
+                      misses.append(i)
+              var ok=rays==1462 and hits==rays and contacts==sweeps
+              print("CVP_CHAIN_NATIVE_STRESS ",JSON.stringify({"triangles":1462,"ray_probes":rays,"ray_hits":hits,"sweep_probes":sweeps,"sweep_contacts":contacts,"misses":misses.size(),"pass":ok,"metric_scale":false,"gameplay_verified":false,"production_green":false}))
+              quit(0 if ok else 4)
+          GD
+          python - <<'PY'
+          import subprocess,time,os,signal,json
+          t=time.monotonic();p=subprocess.Popen(["./Godot_v4.5.1-stable_linux.x86_64","--headless","--path","stress","--script","test.gd"],start_new_session=True)
+          while p.poll() is None:
+              if time.monotonic()-t>90:
+                  os.killpg(p.pid,signal.SIGKILL);p.wait()
+                  raise TimeoutError("NATIVE_STRESS_DEADLINE")
+              time.sleep(2)
+          print("CVP_CHAIN_STRESS_EXIT",json.dumps(dict(exit=p.returncode,seconds=time.monotonic()-t,poll_seconds=2)),flush=True)
+          assert p.returncode==0
+          PY
+      - name: Remove decrypted runtime geometry
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/surface.json" "$RUNNER_TEMP/stress"
