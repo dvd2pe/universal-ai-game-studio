@@ -1,0 +1,66 @@
+name: Publish generic research priority
+on:
+  workflow_run:
+    workflows: ['Public market research model priority']
+    types: [completed]
+    branches: [main, qa/modal-auth-preflight-20261214]
+  push:
+    branches: [main]
+    paths: ['.github/workflows/cvp-publish-generic-priority.yml']
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: generic-research-priority-publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'dvd2pe/universal-ai-game-studio' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: ${{ github.event.workflow_run.id || '50040966052' }}
+    steps:
+      - name: Validate trusted source and publish only generic research order
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json,os,subprocess,re,base64,datetime
+          repo=os.environ['GITHUB_REPOSITORY'];rid=os.environ['SOURCE_RUN']
+          assert re.fullmatch('[0-9]{1,20}',rid)
+          def api(p):return json.loads(subprocess.check_output(['gh','api',p],text=True,timeout=25))
+          run=api(f'repos/{repo}/actions/runs/{rid}')
+          if run['status']!='completed' or run['conclusion']!='success':
+              print('PUBLIC_PRIORITY_WAIT_OR_FAILED');raise SystemExit(0)
+          assert run['head_repository']['full_name']==repo and run['head_branch'] in ('main','qa/modal-auth-preflight-20261214')
+          assert run['run_attempt']==1 and run['path']=='.github/workflows/cvp-public-model-priority.yml'
+          source=api(f"repos/{repo}/contents/.github/workflows/cvp-public-model-priority.yml?ref={run['head_sha']}")
+          assert source['sha']=='d24632cc1f9bb6aac81f3dc78ccc563ec09fc313'
+          jobs=api(f'repos/{repo}/actions/runs/{rid}/jobs')['jobs']
+          j=[x for x in jobs if x['name']=='plan' and x['conclusion']=='success'];assert len(j)==1
+          if not any(x['name']=='Produce generic public research priority, no private inputs' and x['conclusion']=='success' for x in j[0]['steps']):
+              print('PUBLIC_PRIORITY_NO_MODEL_RESULT');raise SystemExit(0)
+          log=subprocess.check_output(['gh','api','--allow-escape-sequences',f"repos/{repo}/actions/jobs/{j[0]['id']}/logs"],text=True,timeout=30)
+          rows=[]
+          for line in log.splitlines():
+              m=re.search(r' PUBLIC_RESEARCH_PRIORITY (\{.*\})$',line)
+              if m:rows.append(json.loads(m.group(1)))
+          assert len(rows)==1
+          q=rows[0];assert q['schema']=='PUBLIC_GENERIC_RESEARCH_PRIORITY_V1' and q['model']=='ggml-org/GLM-5.3-Flash-GGUF' and q['revision']=='93ae818df1f051c6ae901ca798baf5e13be654b3'
+          assert q['scope']=='GENERIC_PUBLIC_RESEARCH_ONLY' and q['gpu']=='H200' and q['realEUR']==0 and q['certified'] is False
+          assert type(q['rank']) is list and all(type(v) is int for v in q['rank']) and sorted(q['rank'])==list(range(9))
+          result={k:q[k] for k in ('schema','model','revision','rank','scope','gpu','realEUR','certified')}
+          result.update(sourceRun=rid,sourceCommit=run['head_sha'],sourceWorkflowBlob=source['sha'],createdAt=run['created_at'])
+          p=f'repos/{repo}/contents/public-research/priority.json'
+          get=subprocess.run(['gh','api',p+'?ref=main'],capture_output=True,text=True,timeout=25)
+          b={'message':'[skip ci] publish generic public research priority','branch':'main','content':base64.b64encode(json.dumps(result,sort_keys=True,allow_nan=False).encode()).decode()}
+          if get.returncode==0:
+              old=json.loads(get.stdout);prev=json.loads(base64.b64decode(old['content']))
+              if prev.get('createdAt','')>=result['createdAt']:
+                  print('PUBLIC_PRIORITY_ALREADY_CURRENT');raise SystemExit(0)
+              b['sha']=old['sha']
+          subprocess.run(['gh','api','--method','PUT',p,'--input','-'],input=json.dumps(b),text=True,check=True,stdout=subprocess.DEVNULL,timeout=30)
+          actual=api(p+'?ref=main');assert json.loads(base64.b64decode(actual['content']))==result
+          print('PUBLIC_GENERIC_PRIORITY_PUBLISHED')
+          PY
