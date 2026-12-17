@@ -1,0 +1,87 @@
+name: CVP continuous world successor audit
+on:
+  workflow_run:
+    workflows: ['CVP GTA world continuous calibration and native import']
+    types: [completed]
+    branches: [qa/gvp-sam-recovery]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  audit:
+    if: github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: ${{ github.event.workflow_run.id }}
+    steps:
+      - name: Independently verify actual predecessor and geometry candidate
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json,os,subprocess,re,time,math,base64,hashlib,urllib.request,urllib.error,urllib.parse
+          repo=os.environ["GITHUB_REPOSITORY"];rid=os.environ["SOURCE_RUN"]
+          def api(path):
+              return json.loads(subprocess.check_output(["gh","api",path]))
+          started=time.monotonic()
+          for _ in range(60):
+              run=api(f"repos/{repo}/actions/runs/{rid}")
+              assert run["head_repository"]["full_name"]==repo and run["head_branch"]=="qa/gvp-sam-recovery"
+              assert run["path"]==".github/workflows/cvp-gta-world-continuous.yml"
+              assert run["head_sha"]=="860cbba83fb29bc1e783463e9eadfd4d33d5743b"
+              if run["status"]=="completed":break
+              time.sleep(5)
+          assert run["status"]=="completed"
+          if run["conclusion"]!="success":
+              print("CVP_SUCCESSOR_BLOCKER",json.dumps(dict(source_run=rid,conclusion=run["conclusion"],production_green=False)),flush=True)
+              raise SystemExit(4)
+          jobs=api(f"repos/{repo}/actions/runs/{rid}/jobs")["jobs"]
+          assert len(jobs)==1 and jobs[0]["conclusion"]=="success"
+          # API authorization belongs only to api.github.com, not signed storage.
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          req=urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/jobs/{jobs[0]['id']}/logs",headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"cvp-world-audit"})
+          try:
+              with urllib.request.build_opener(NoRedirect).open(req,timeout=30) as f:raw=f.read().decode()
+          except urllib.error.HTTPError as ex:
+              if ex.code not in (301,302,303,307,308):raise
+              location=ex.headers["Location"];u=urllib.parse.urlparse(location)
+              assert u.scheme=="https" and u.hostname and (u.hostname.endswith(".blob.core.windows.net") or u.hostname.endswith(".actions.githubusercontent.com") or u.hostname.endswith(".githubusercontent.com"))
+              with urllib.request.urlopen(urllib.request.Request(location,headers={"User-Agent":"cvp-world-audit"}),timeout=30) as f:raw=f.read().decode()
+          def line(marker):
+              matches=re.findall(r"^\d{4}-\d{2}-\d{2}T[0-9:.]+Z "+marker+r" (\{.*\})\s*$",raw,re.M)
+              assert len(matches)==1,marker
+              return json.loads(matches[0])
+          r=line("CVP_WORLD_RECEIPT")
+          assert r["source_sha256"]=="a2505c30c45126a1d6d35b54e9691d65261641b880e844f2dbcd5748b8e17d39"
+          assert r["frames"]==r["unique_frames"]==45
+          assert r["production_green"] is False
+          def choose(rows):
+              for m in rows:
+                  assert type(m["registered"]) is int and 0<m["registered"]<=45
+                  assert type(m["points3D"]) is int and m["points3D"]>=0
+                  assert math.isfinite(m["mean_reprojection_px"]) and m["mean_reprojection_px"]>=0
+              return max((m for m in rows if m["points3D"]>=100),key=lambda m:(m["registered"],m["points3D"],-m["mean_reprojection_px"]),default=None)
+          best=choose(r["models"])
+          assert best is not None and best==r["best"]
+          assert choose([dict(registered=6,points3D=10,mean_reprojection_px=.15),dict(registered=6,points3D=415,mean_reprojection_px=.326)])["points3D"]==415
+          assert choose([dict(registered=45,points3D=10,mean_reprojection_px=.01)]) is None
+          baseline=dict(registered=5,points3D=380,mean_reprojection_px=.33647622758332196)
+          dominates=best["registered"]>=baseline["registered"] and best["points3D"]>=baseline["points3D"] and best["mean_reprojection_px"]<=baseline["mean_reprojection_px"]
+          assert r["baseline_dominance"]==dominates
+          header=line("CVP_WORLD_HEADER")
+          chunks=sorted((int(i),b) for i,b in re.findall(r"^\d{4}-\d{2}-\d{2}T[0-9:.]+Z CVP_WORLD_CHUNK (\d+) ([A-Za-z0-9+/=]+)\s*$",raw,re.M))
+          assert [i for i,b in chunks]==list(range(len(chunks)))
+          encoded="".join(b for i,b in chunks)
+          assert len(encoded)==header["length"]
+          assert hashlib.sha256(base64.b64decode(encoded,validate=True)).hexdigest()==header["sha256"]
+          local=line("CVP_CAMERA_LOCAL_RECEIPT")
+          native=line("CVP_NATIVE_SPARSE_WORLD")
+          assert local["registered"]==best["registered"]==native["cameras"]
+          assert local["points"]==best["points3D"]==native["points"]
+          assert local["regressions"]==0 and local["after"]<=local["before"]+1e-9
+          assert native["native_import"] is True and native["production_green"] is False
+          result=dict(source_run=rid,source_job=jobs[0]["id"],best=best,camera_local=local,native_import=native,encrypted_checkpoint_verified=True,ciphertext_sha256=header["sha256"],prior_45_camera_coverage_preserved=best["registered"]==45,scope="native sparse import and retrospective calibration only",next_action="DENSE_GEOMETRY_WITH_VALIDATED_CAMERAS" if best["registered"]==45 else "RESTORE_FULL_CAMERA_COVERAGE",production_green=False,elapsed_seconds=time.monotonic()-started)
+          print("CVP_CONTINUOUS_SUCCESSOR_RECEIPT",json.dumps(result),flush=True)
+          PY
