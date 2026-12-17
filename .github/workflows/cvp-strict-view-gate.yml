@@ -20,7 +20,7 @@ jobs:
           umask 077
           trap 'rm -f "$RUNNER_TEMP/cvp-strict-log" "$RUNNER_TEMP/cvp-strict-meta"' EXIT
           gh api "repos/$GITHUB_REPOSITORY/actions/jobs/153982243807" > "$RUNNER_TEMP/cvp-strict-meta"
-          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/153982243807/logs" > "$RUNNER_TEMP/cvp-strict-log"
+          gh api --allow-escape-sequences "repos/$GITHUB_REPOSITORY/actions/jobs/153982243807/logs" > "$RUNNER_TEMP/cvp-strict-log"
           python - <<'PY'
           import json, math, os, re, copy
           from pathlib import Path
