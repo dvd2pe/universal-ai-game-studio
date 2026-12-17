@@ -1,0 +1,64 @@
+name: Public typed executor graph qualification
+on:
+  push:
+    branches: [main]
+    paths: ['public-research/executor_graph.py','.github/workflows/public-executor-graph.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: public-executor-graph
+  cancel-in-progress: false
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            /public-research/executor_graph.py
+            /public-research/scheduler_tournament.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          python3 public-research/executor_graph.py --test
+          python3 public-research/executor_graph.py --input public-research/scheduler_tournament.py
+  audit:
+    needs: benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            /public-research/executor_graph.py
+            /public-research/scheduler_tournament.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Independently replay exact public input and verify bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 public-research/executor_graph.py --input public-research/scheduler_tournament.py > "$RUNNER_TEMP/replay"
+          job=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" --jq '.jobs[] | select(.name=="benchmark" and .conclusion=="success") | .id')
+          [[ "$job" =~ ^[0-9]+$ ]]
+          gh api --allow-escape-sequences "repos/$GITHUB_REPOSITORY/actions/jobs/$job/logs" > "$RUNNER_TEMP/original"
+          python3 - <<'PY'
+          import json,os,pathlib,re,hashlib
+          p=pathlib.Path(os.environ['RUNNER_TEMP'])
+          rows=re.findall(r'^\d{4}-\d{2}-\d{2}T[0-9:.]+Z PUBLIC_EXECUTOR_GRAPH_QA (\{.*\})\s*$',(p/'original').read_text(),re.M)
+          assert len(rows)==1
+          q=json.loads(rows[0]); replay=json.loads((p/'replay').read_text().split(' ',1)[1])
+          assert q==replay
+          assert q['private_inputs'] is q['gpu_launched'] is q['production_promoted'] is q['model_generated'] is False
+          raw=pathlib.Path('public-research/scheduler_tournament.py').read_bytes()
+          h=hashlib.sha256(raw).hexdigest()
+          for r in (q['baseline'],q['parallel']):
+              assert r['input_sha256']==h and len(r['checked'])==3
+              for k in r['checked']:assert r['outputs'][k]=={'bytes':len(raw),'sha256':h}
+          print('PUBLIC_EXECUTOR_GRAPH_AUDIT_PASS',json.dumps({'source_sha256':h,'reference_bytes':q['reference_bytes'],'selected_bytes':q['selected_bytes'],'selected':q['selected'],'checked':3,'parallel_workers':q['parallel']['workers'],'production_promoted':False}),flush=True)
+          PY
