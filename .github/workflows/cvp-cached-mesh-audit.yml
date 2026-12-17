@@ -1,0 +1,63 @@
+name: CVP cached mesh independent successor
+on:
+  workflow_run:
+    workflows: ['CVP GTA cached world mesh and encrypted native successor']
+    types: [completed]
+    branches: [qa/gvp-sam-recovery]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  audit:
+    if: github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE: ${{ github.event.workflow_run.id }}
+    steps:
+      - name: Authenticate producer and consumer, then persist independent evidence
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json,os,subprocess,re,hashlib,base64,urllib.request,urllib.error,urllib.parse,time
+          repo=os.environ["GITHUB_REPOSITORY"];rid=os.environ["SOURCE"];assert rid.isdigit()
+          def api(path):return json.loads(subprocess.check_output(["gh","api",path],timeout=20))
+          r=api(f"repos/{repo}/actions/runs/{rid}")
+          assert r["head_repository"]["full_name"]==repo and r["head_branch"]=="qa/gvp-sam-recovery" and r["path"]==".github/workflows/cvp-gta-mesh-successor.yml"
+          assert r["head_sha"]=="19e26a301e75201cf8833add4534a569e9f534c0"
+          jobs=api(f"repos/{repo}/actions/runs/{rid}/jobs")["jobs"]
+          result=dict(source_run=rid,run_id=os.environ["GITHUB_RUN_ID"],production_green=False,model_calls=0)
+          if r["conclusion"]!="success":
+              result.update(state="BLOCKED",cause="WORKER_FAILED",jobs=[dict(name=j["name"],conclusion=j["conclusion"],failed_steps=[s["name"] for s in j["steps"] if s["conclusion"]=="failure"]) for j in jobs])
+          else:
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*a,**k):return None
+              def logs(j):
+                  u=f"https://api.github.com/repos/{repo}/actions/jobs/{j}/logs"
+                  req=urllib.request.Request(u,headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"User-Agent":"cvp-surface-audit"})
+                  try:
+                      with urllib.request.build_opener(NoRedirect).open(req,timeout=20) as f:return f.read().decode()
+                  except urllib.error.HTTPError as ex:
+                      if ex.code not in (301,302,303,307,308):raise
+                      u=ex.headers["Location"];p=urllib.parse.urlparse(u)
+                      assert p.scheme=="https" and p.hostname and (p.hostname.endswith(".blob.core.windows.net") or p.hostname.endswith(".actions.githubusercontent.com") or p.hostname.endswith(".githubusercontent.com"))
+                      with urllib.request.urlopen(urllib.request.Request(u,headers={"User-Agent":"cvp-surface-audit"}),timeout=30) as f:return f.read().decode()
+              def marker(raw,name):
+                  m=re.findall(r"^\d{4}-\d{2}-\d{2}T[0-9:.]+Z "+name+r" (\{.*\})\s*$",raw,re.M)
+                  assert len(m)==1,name
+                  return json.loads(m[0])
+              js={j["name"]:j for j in jobs};assert set(js)=={"mesh","native"} and all(j["conclusion"]=="success" for j in jobs)
+              a=logs(js["mesh"]["id"]);b=logs(js["native"]["id"])
+              surface=marker(a,"CVP_SURFACE_RECEIPT");transfer=marker(a,"CVP_SURFACE_AUTOMATIC_TRANSFER");received=marker(b,"CVP_SURFACE_CONSUMER_AUTHENTICATED");native=marker(b,"CVP_NATIVE_SURFACE_RECEIPT")
+              assert "CVP_CACHED_WORLD_RECOVERED 45 2050 NO_COLMAP_REEXECUTION" in a
+              assert transfer["plain_sha256"]==received["sha256"] and transfer["bytes"]==received["bytes"]
+              assert native["native_mesh_import"] is True and native["collision_resource"] is True and native["triangles"]==surface["best"]["triangles"]==native["collision_faces"]
+              assert surface["best"]["unsupported_triangles"]==0 and surface["holdout_points"]==410
+              assert native["production_green"] is False
+              result.update(state="PARTIAL",cached_world=True,surface=surface["best"],native=native,transfer=transfer,next="DENSE_MULTIVIEW_AND_ACTUAL_PHYSICS_TEST",blockers=["DENSE_WORLD_UNVERIFIED","NO_METRIC_SCALE","NO_VISUAL_SSIM","GLM_SPEND_CAP_UNVERIFIED"])
+          path=f"repos/{repo}/contents/qa/cvp-production-evidence/{rid}-mesh-audit.json"
+          payload=dict(branch="main",message="[skip ci] Independent cached mesh audit "+rid,content=base64.b64encode(json.dumps(result,sort_keys=True).encode()).decode())
+          subprocess.run(["gh","api","--method","PUT",path,"--input","-"],input=json.dumps(payload).encode(),check=True,stdout=subprocess.DEVNULL,timeout=20)
+          print("CVP_CACHED_MESH_AUDIT",json.dumps(result),flush=True)
+          PY
