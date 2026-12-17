@@ -1,0 +1,47 @@
+name: CVP cached model readiness
+on:
+  push:
+    branches: [qa/modal-auth-preflight-20261214]
+    paths: ['.github/workflows/cvp-modal-director-cache-gate.yml']
+permissions:
+  contents: read
+concurrency:
+  group: cvp-modal-director-cache-gate
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.repository == 'dvd2pe/universal-ai-game-studio' && github.ref == 'refs/heads/qa/modal-auth-preflight-20261214' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - name: Read existing model cache metadata and spending guard without starting compute
+        run: |
+          set -euo pipefail
+          python3 -m pip install -q modal==1.7.0
+          python3 - <<'PY'
+          import modal,json
+          from decimal import Decimal as D
+          try:
+              w=modal.Workspace.from_context();w.hydrate()
+              name=w.name() if callable(w.name) else w.name
+              assert name=="davideit"
+              bill=w.billing.summary();m,b=D(str(bill.metered_cost)),D(str(bill.billed_cost))
+              assert all(x.is_finite() and x>=0 for x in (m,b))
+              estimate=D("6.389")*D(420)/D(3600)
+              print("CVP_DIRECTOR_CREDIT_GATE",json.dumps(dict(allowed=b==0 and m+estimate<=D("15.45"),billedZero=b==0,estimateUSD=str(estimate.quantize(D(".0001"))),gpuStarted=False,hardLimitVerified=False)))
+              v=modal.Volume.from_name("cvp-glm53-flash-q2-cache",create_if_missing=False,environment_name="main")
+              root="/93ae818df1f051c6ae901ca798baf5e13be654b3"
+              manifest=json.loads(b"".join(v.read_file(root+"/verified.json")))
+              expected={"GLM-5.3-Flash-Q2_K_S-00001-of-00002.gguf":(9430112,"22e3599ff1cac02e854269b610030800e319151e1ed01838d7087f20b187091d"),"GLM-5.3-Flash-Q2_K_S-00002-of-00002.gguf":(110017922752,"61ed849acb67dc7832eda82e9fad0f0257edcd20ced1fc7640e5e329ed6951b4")}
+              assert manifest["repository"]=="ggml-org/GLM-5.3-Flash-GGUF" and manifest["revision"]==root[1:]
+              assert manifest["files"]=={k:{"size":size,"sha256":sha} for k,(size,sha) in expected.items()}
+              entries={x.path.rsplit("/",1)[-1]:x.size for x in v.listdir(root)}
+              assert all(entries.get(k)==size for k,(size,_) in expected.items())
+              print("CVP_DIRECTOR_CACHE_METADATA_PASS")
+          except Exception as e:
+              print("CVP_DIRECTOR_PREFLIGHT_BLOCKED",type(e).__name__)
+              raise SystemExit(1) from None
+          PY
