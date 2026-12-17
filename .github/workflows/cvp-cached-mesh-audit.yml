@@ -25,7 +25,7 @@ jobs:
           def api(path):return json.loads(subprocess.check_output(["gh","api",path],timeout=20))
           r=api(f"repos/{repo}/actions/runs/{rid}")
           assert r["head_repository"]["full_name"]==repo and r["head_branch"]=="qa/gvp-sam-recovery" and r["path"]==".github/workflows/cvp-gta-mesh-successor.yml"
-          assert r["head_sha"]=="19e26a301e75201cf8833add4534a569e9f534c0"
+          assert r["head_sha"] in ("19e26a301e75201cf8833add4534a569e9f534c0","2d62dc49a5428ac4b8cc7e1dfee4a25e4068c6f5")
           jobs=api(f"repos/{repo}/actions/runs/{rid}/jobs")["jobs"]
           result=dict(source_run=rid,run_id=os.environ["GITHUB_RUN_ID"],production_green=False,model_calls=0)
           if r["conclusion"]!="success":
