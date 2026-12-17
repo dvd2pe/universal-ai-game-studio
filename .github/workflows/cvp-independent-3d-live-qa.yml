@@ -1,0 +1,145 @@
+name: OMEGA independent public 3D GLM feedback qualification
+on:
+  push:
+    branches: [qa/modal-auth-preflight-20261214]
+    paths: ['.github/workflows/cvp-independent-3d-live-qa.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: public-market-research-model-priority
+  cancel-in-progress: false
+jobs:
+  plan:
+    if: github.repository == 'dvd2pe/universal-ai-game-studio' && github.run_attempt == 1 && github.ref == 'refs/heads/qa/modal-auth-preflight-20261214'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      allowed: ${{ steps.budget.outputs.allowed }}
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: public-research
+      - name: Gate a single cached open model inference
+        id: budget
+        run: |
+          set -euo pipefail
+          python3 -m pip install -q modal==1.7.0
+          python3 - <<'PY'
+          import modal,os,json
+          from decimal import Decimal as D
+          w=modal.Workspace.from_context();w.hydrate()
+          name=w.name() if callable(w.name) else w.name
+          assert name=='davideit'
+          s=w.billing.summary();m,b=D(str(s.metered_cost)),D(str(s.billed_cost))
+          assert all(x.is_finite() and x>=0 for x in (m,b))
+          est=D('6.389')*D(420)/D(3600)
+          allowed=b==0 and m+est<=D('15.45')
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('allowed='+str(allowed).lower()+'\n')
+          print('PUBLIC_MODEL_BUDGET_GATE',json.dumps({'allowed':allowed,'maxActiveEstimateUSD':str(est.quantize(D('.0001'))),'hardLimitVerified':False}))
+          PY
+      - name: Run two isolated public synthetic 3D decision-feedback loops
+        if: steps.budget.outputs.allowed == 'true'
+        run: |
+          set -euo pipefail
+          cat public-research/omega_independent_3d.py > /tmp/research_priority.py
+          cat >> /tmp/research_priority.py <<'PY'
+          import modal,hashlib,json,math,subprocess,tempfile,time,urllib.request
+          from pathlib import Path
+          app=modal.App("public-independent-3d-feedback-qa")
+          model="ggml-org/GLM-5.3-Flash-GGUF"
+          rev="93ae818df1f051c6ae901ca798baf5e13be654b3"
+          volume=modal.Volume.from_name("cvp-glm53-flash-q2-cache",create_if_missing=False,environment_name="main")
+          image=(modal.Image.from_registry("nvidia/cuda:12.8.1-devel-ubuntu22.04",add_python="3.11")
+           .apt_install("git","cmake","build-essential","libcurl4-openssl-dev")
+           .pip_install("huggingface_hub==0.36.0")
+           .run_commands("git init /opt/llama && cd /opt/llama && git remote add origin https://github.com/ggml-org/llama.cpp.git && git fetch --depth 1 origin 1579b02545274244eb159d204218d8dfab37baf0 && git checkout --detach FETCH_HEAD",
+           "set -eu; test -r /usr/local/cuda/lib64/stubs/libcuda.so; mkdir -p /tmp/cvp-cuda-link; ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /tmp/cvp-cuda-link/libcuda.so.1; printf '#include <cuda.h>\\nCUresult probe(CUmemGenericAllocationHandle h){return cuMemRelease(h);}\\n' > /tmp/cvp-cuda-link/probe.c; cc -shared -fPIC -I/usr/local/cuda/include /tmp/cvp-cuda-link/probe.c -L/usr/local/cuda/lib64/stubs -lcuda -o /tmp/cvp-cuda-link/libprobe.so; printf 'extern int probe(unsigned long long); int main(void){return probe(0);}\\n' > /tmp/cvp-cuda-link/main.c; cc /tmp/cvp-cuda-link/main.c -L/tmp/cvp-cuda-link -lprobe -Wl,-rpath-link,/tmp/cvp-cuda-link -o /tmp/cvp-cuda-link/probe; echo CVP_CUDA_LINK_PREFLIGHT_PASS",
+           "cmake -S /opt/llama -B /opt/llama/build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=90 -DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath-link,/tmp/cvp-cuda-link -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=ON -DCMAKE_BUILD_TYPE=Release",
+           "cmake --build /opt/llama/build -j 8 --target llama-server && rm -rf /tmp/cvp-cuda-link && echo CVP_CUDA_SERVER_BUILD_PASS"))
+          @app.function(image=image,gpu="H200",cpu=8,memory=131072,ephemeral_disk=524288,timeout=420,retries=0,min_containers=0,max_containers=1,scaledown_window=2,volumes={"/weights":volume.read_only()})
+          def rank():
+              t=time.monotonic()
+              gpu=subprocess.check_output(["nvidia-smi","--query-gpu=name","--format=csv,noheader"],text=True).strip();assert "H200" in gpu
+              root=Path("/weights")/rev
+              manifest=json.loads((root/"verified.json").read_text())
+              expected={"GLM-5.3-Flash-Q2_K_S-00001-of-00002.gguf":(9430112,"22e3599ff1cac02e854269b610030800e319151e1ed01838d7087f20b187091d"),"GLM-5.3-Flash-Q2_K_S-00002-of-00002.gguf":(110017922752,"61ed849acb67dc7832eda82e9fad0f0257edcd20ced1fc7640e5e329ed6951b4")}
+              assert manifest=={"repository":model,"revision":rev,"files":{k:{"size":size,"sha256":sha} for k,(size,sha) in expected.items()}}
+              assert all((root/k).is_file() and not (root/k).is_symlink() and (root/k).stat().st_size==size for k,(size,_) in expected.items())
+              with tempfile.TemporaryDirectory() as d:
+                  with open(Path(d)/"server.log","w") as log:
+                      p=subprocess.Popen(["/opt/llama/build/bin/llama-server","-m",str(root/next(iter(expected))),"-ngl","999","-c","4096","-np","1","-ub","256","--host","127.0.0.1","--port","8080","--jinja"],stdout=log,stderr=subprocess.STDOUT)
+                      try:
+                          while time.monotonic()-t<280:
+                              assert p.poll() is None
+                              try:
+                                  with urllib.request.urlopen("http://127.0.0.1:8080/health",timeout=2) as r:
+                                      if json.load(r).get("status")=="ok":break
+                              except OSError:pass
+                              time.sleep(2)
+                          else:raise TimeoutError("MODEL_NOT_READY")
+                          def infer(q):
+                              allowed=q["allowed"]
+                              grammar="root ::= "+" | ".join(json.dumps(str(i)) for i in allowed)
+                              prompt="Choose one permitted estimator to improve a public synthetic 3D calibration benchmark. Use only the current lane and its audited feedback. Output one allowed digit. "+canonical(q)+"\nAnswer:"
+                              req=urllib.request.Request("http://127.0.0.1:8080/completion",data=json.dumps({"prompt":prompt,"grammar":grammar,"n_predict":16,"temperature":0,"stream":False,"cache_prompt":False}).encode(),headers={"Content-Type":"application/json"})
+                              with urllib.request.urlopen(req,timeout=30) as r:v=json.load(r)
+                              value=json.loads(v["content"].strip())
+                              if type(value) is not int or value not in allowed or v.get("stopped_limit") or v.get("stop_type")=="limit":raise ValueError("INVALID_MODEL_ACTION")
+                              return value
+                          result=execute(infer)
+                          return {"schema":"PUBLIC_3D_ISOLATED_FEEDBACK_V1","model":model,"revision":rev,"gpu":"H200","scope":"PUBLIC_SYNTHETIC_3D_ONLY","lanes":result,"audit":audit(result),"modelCalls":4,"productionCycles":0,"certified":False,"seconds":round(time.monotonic()-t,3)}
+                      finally:
+                          p.terminate()
+                          try:p.wait(timeout=5)
+                          except subprocess.TimeoutExpired:p.kill();p.wait()
+          @app.local_entrypoint()
+          def main():
+              result=rank.remote()
+              print("PUBLIC_3D_ISOLATED_FEEDBACK",json.dumps(result,sort_keys=True,allow_nan=False),flush=True)
+          PY
+          # Refuse a new run if the original guard no longer allows it.
+          python3 - <<'PY'
+          import modal
+          from decimal import Decimal as D
+          w=modal.Workspace.from_context();w.hydrate();s=w.billing.summary()
+          assert D(str(s.billed_cost))==0 and D(str(s.metered_cost))+D("6.389")*D(420)/D(3600)<=D("15.45")
+          PY
+          timeout 510s modal run /tmp/research_priority.py
+      - name: Explicit no-spend fallback
+        if: steps.budget.outputs.allowed != 'true'
+        run: echo PUBLIC_MODEL_PRIORITY_CREDIT_GUARD
+
+  audit:
+    needs: plan
+    if: needs.plan.outputs.allowed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: public-research
+      - name: Independently replay both generic benchmark histories
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          job=$(gh api repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs --jq '.jobs[]|select(.name=="plan" and .conclusion=="success")|.id')
+          [[ "$job" =~ ^[0-9]+$ ]]
+          gh api --allow-escape-sequences repos/$GITHUB_REPOSITORY/actions/jobs/$job/logs > "$RUNNER_TEMP/plan.log"
+          unset GH_TOKEN
+          PYTHONPATH=public-research python3 - <<'PY'
+          import json,os,pathlib,re
+          import omega_independent_3d as q
+          rows=re.findall(r'^\S+ PUBLIC_3D_ISOLATED_FEEDBACK (\{.*\})\s*$',(pathlib.Path(os.environ["RUNNER_TEMP"])/"plan.log").read_text(),re.M)
+          assert len(rows)==1
+          r=json.loads(rows[0]);assert r["scope"]=="PUBLIC_SYNTHETIC_3D_ONLY" and r["model"]=="ggml-org/GLM-5.3-Flash-GGUF" and r["revision"]=="93ae818df1f051c6ae901ca798baf5e13be654b3" and r["gpu"]=="H200"
+          assert r["modelCalls"]==4 and r["productionCycles"]==0 and r["certified"] is False
+          receipt=q.audit(r["lanes"]);assert receipt==r["audit"]
+          print("PUBLIC_3D_INDEPENDENT_AUDIT",json.dumps(receipt,sort_keys=True),flush=True)
+          PY
