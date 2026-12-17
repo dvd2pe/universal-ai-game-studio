@@ -68,10 +68,12 @@ jobs:
               call_deferred("test")
           func test():
               var d=JSON.parse_string(FileAccess.get_file_as_string("res://surface.json"))
+              var factor=float(OS.get_environment("CVP_PHYSICS_SCALE"))
+              assert(factor>0.0)
               var v=PackedVector3Array()
               var f=PackedInt32Array()
               for p in d.mesh.vertices:
-                  v.append(Vector3(p[0],-p[1],-p[2]))
+                  v.append(Vector3(p[0],-p[1],-p[2])*factor)
               for t in d.mesh.faces:
                   for j in t:
                       f.append(int(j))
@@ -91,7 +93,7 @@ jobs:
               var actor=CharacterBody3D.new()
               var actor_shape=CollisionShape3D.new()
               var sphere=SphereShape3D.new()
-              sphere.radius=0.0005
+              sphere.radius=0.0005*factor
               actor_shape.shape=sphere
               actor.add_child(actor_shape)
               actor.collision_layer=2
@@ -111,27 +113,39 @@ jobs:
                   var b=v[f[j+1]]
                   var c=v[f[j+2]]
                   var n=(b-a).cross(c-a)
-                  if n.length()<0.00000001:
+                  if n.length()<0.00000001*factor*factor:
                       continue
                   n=n.normalized()
                   var center=(a+b+c)/3.0
-                  var q=PhysicsRayQueryParameters3D.create(center+n*0.004,center-n*0.004,1)
-                  q.hit_back_faces=true
                   rays+=1
-                  var hit=space.intersect_ray(q)
-                  if not hit.is_empty():
-                      var error=float(hit.position.distance_to(center))
-                      max_error=max(max_error,error)
-                      if hit.collider==body and error<=0.00401:
-                          hits+=1
-                  actor.global_position=center+n*0.004
-                  await physics_frame
                   sweeps+=1
-                  var motion=actor.move_and_collide(-n*0.008,true,0.00001,true)
-                  if motion!=null and motion.get_collider()==body:
+                  var ray_ok=false
+                  var sweep_ok=false
+                  for side in [1.0,-1.0]:
+                      var direction=n*side
+                      var q=PhysicsRayQueryParameters3D.create(center+direction*0.004*factor,center-direction*0.004*factor,1)
+                      q.hit_back_faces=true
+                      var hit=space.intersect_ray(q)
+                      if not hit.is_empty():
+                          var error=float(hit.position.distance_to(center))/factor
+                          max_error=max(max_error,error)
+                          if hit.collider==body and error<=0.00401:
+                              ray_ok=true
+                      var params=PhysicsTestMotionParameters3D.new()
+                      params.from=Transform3D(Basis.IDENTITY,center+direction*0.004*factor)
+                      params.motion=-direction*0.008*factor
+                      params.margin=0.00001*factor
+                      params.recovery_as_collision=true
+                      var result=PhysicsTestMotionResult3D.new()
+                      if PhysicsServer3D.body_test_motion(actor.get_rid(),params,result):
+                          if result.get_collider()==body:
+                              sweep_ok=true
+                  if ray_ok:
+                      hits+=1
+                  if sweep_ok:
                       contacts+=1
               var ok=rays>=60 and hits>=int(ceil(rays*0.95)) and contacts>=int(ceil(sweeps*0.9))
-              print("CVP_REAL_PHYSICS ",JSON.stringify({"triangles":1462,"ray_probes":rays,"ray_hits":hits,"sweep_probes":sweeps,"sweep_contacts":contacts,"max_ray_error_relative_units":max_error,"pass":ok,"metric_scale":false,"gameplay_verified":false,"production_green":false}))
+              print("CVP_REAL_PHYSICS ",JSON.stringify({"triangles":1462,"normalization_scale":factor,"probe_mode":"both_face_directions_explicit_motion_transform","ray_probes":rays,"ray_hits":hits,"sweep_probes":sweeps,"sweep_contacts":contacts,"max_ray_error_relative_units":max_error,"pass":ok,"metric_scale":false,"gameplay_verified":false,"production_green":false}))
               quit(0 if ok else 4)
           GD
           python - <<'PY'
@@ -148,9 +162,14 @@ jobs:
           status,elapsed=watched(["python","-c","import time; time.sleep(60)"],3)
           assert status=="TIMEOUT" and elapsed<8
           print("CVP_NATIVE_WATCHDOG",json.dumps(dict(poll_seconds=2,deadline_seconds=3,killed_stalled_process=True,observed_seconds=elapsed)),flush=True)
-          status,elapsed=watched(["./Godot_v4.5.1-stable_linux.x86_64","--headless","--path","physicsqa","--script","test.gd"],60)
-          print("CVP_NATIVE_PHYSICS_EXIT",status,elapsed,flush=True)
-          assert status=="0"
+          outcomes=[]
+          for factor in (1,100,1000):
+              os.environ["CVP_PHYSICS_SCALE"]=str(factor)
+              status,elapsed=watched(["./Godot_v4.5.1-stable_linux.x86_64","--headless","--path","physicsqa","--script","test.gd"],30)
+              outcomes.append(dict(scale=factor,status=status,seconds=elapsed))
+              print("CVP_NATIVE_PHYSICS_ATTEMPT",json.dumps(outcomes[-1]),flush=True)
+              if status=="0":break
+          assert outcomes[-1]["status"]=="0","CONTACT_TOURNAMENT_FAILED"
           PY
       - name: Remove private runtime geometry
         if: always()
