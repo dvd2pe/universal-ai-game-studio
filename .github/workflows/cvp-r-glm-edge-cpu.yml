@@ -1,0 +1,127 @@
+name: CVP-R GLM Edge CPU autonomous audit
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/cvp-r-glm-edge-cpu.yml']
+  workflow_run:
+    workflows: ['CVP-R strict per-view replay gate']
+    types: [completed]
+    branches: [qa/gvp-sam-recovery]
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: cvp-r-glm-edge-cpu
+  cancel-in-progress: false
+jobs:
+  director:
+    if: github.run_attempt == 1 && (github.event_name == 'push' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      AUDIT_RUN: ${{ github.event.workflow_run.id || '49958567769' }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Recover verified aggregate evidence
+        run: |
+          set -euo pipefail
+          umask 077
+          python - <<'PY'
+          import json,os,subprocess,re,hashlib
+          from pathlib import Path
+          p=Path(os.environ["RUNNER_TEMP"])
+          repo=os.environ["GITHUB_REPOSITORY"]
+          rid=os.environ["AUDIT_RUN"]
+          assert re.fullmatch(r"[0-9]+",rid)
+          def api(path,raw=False):
+              cmd=["gh","api"]+(["--allow-escape-sequences"] if raw else [])+[path]
+              s=subprocess.check_output(cmd,text=True,timeout=45)
+              return s if raw else json.loads(s)
+          meta=api(f"repos/{repo}/actions/runs/{rid}")
+          assert meta["head_repository"]["full_name"]==repo and meta["head_branch"]=="qa/gvp-sam-recovery"
+          assert meta["path"]==".github/workflows/cvp-strict-view-gate.yml" and meta["conclusion"]=="success"
+          jobs=[j for j in api(f"repos/{repo}/actions/runs/{rid}/jobs")["jobs"] if j["name"]=="audit" and j["conclusion"]=="success"]
+          assert len(jobs)==1
+          log=api(f"repos/{repo}/actions/jobs/{jobs[0]['id']}/logs",True)
+          m=re.findall(r"^\d{4}-\d{2}-\d{2}T[0-9:.]+Z CVP_STRICT_VIEW_GATE (\{.*\})\s*$",log,re.M)
+          assert len(m)==1
+          a=json.loads(m[0])
+          assert a["source_run"]==49956900173 and a["tests_passed"]==6 and a["production_green"] is False
+          assert len(a["variants"])==3 and {v["planes"] for v in a["variants"]}=={32,48,64}
+          a["audit_run"]=rid
+          (p/"cvp-edge-evidence.json").write_text(json.dumps(a,allow_nan=False))
+          print("CVP_EDGE_SOURCE_VERIFIED",rid,flush=True)
+          PY
+      - name: Install pinned public GLM Edge CPU runtime and verify model
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p cvp-llama
+          gh release download b9354 --repo ggml-org/llama.cpp --pattern 'llama-b9354-bin-ubuntu-x64.tar.gz' --dir cvp-llama
+          tar -xzf cvp-llama/llama-b9354-bin-ubuntu-x64.tar.gz -C cvp-llama
+          curl --fail --location --retry 2 --max-time 300 --silent --show-error -o cvp-edge.gguf 'https://huggingface.co/zai-org/glm-edge-1.5b-chat-gguf/resolve/5fee502f1f6312dde56281cc8c5c0db2254198a9/ggml-model-Q4_K_M.gguf'
+          echo 'c78e1b978b44cd4d88d4bdc81ada1ca26b0089c502704c4e527ff6dc11e08f75  cvp-edge.gguf' | sha256sum -c
+          find cvp-llama -type f -name llama-server -print -quit > cvp-edge-server-path
+          test -s cvp-edge-server-path
+      - name: Actual GLM decisions and automatic bounded worker feedback
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          server=$(cat cvp-edge-server-path)
+          export LD_LIBRARY_PATH="$(dirname "$server"):${LD_LIBRARY_PATH:-}"
+          "$server" -m cvp-edge.gguf -ngl 0 -t 4 -c 2048 --host 127.0.0.1 --port 8081 > cvp-edge-server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; rm -f cvp-edge-evidence.json cvp-edge.gguf cvp-edge-server.log' EXIT
+          python - <<'PY'
+          import json,os,time,hashlib,urllib.request,math
+          from pathlib import Path
+          started=time.monotonic()
+          def canonical(x):return json.dumps(x,sort_keys=True,separators=(",",":"),allow_nan=False)
+          def get(path,data=None,timeout=10):
+              req=urllib.request.Request("http://127.0.0.1:8081"+path,data=None if data is None else canonical(data).encode(),headers={"Content-Type":"application/json"})
+              with urllib.request.urlopen(req,timeout=timeout) as f:return json.load(f)
+          for i in range(90):
+              try:
+                  if get("/health").get("status")=="ok":break
+              except Exception:time.sleep(1)
+          else:raise SystemExit("GLM_CPU_LOAD_FAILED")
+          a=json.loads(Path("cvp-edge-evidence.json").read_text())
+          rows=a["variants"]
+          for v in rows:
+              assert type(v["points"]) is int and v["points"]>0
+              assert math.isfinite(v["coverage_gain"])
+              assert v["eligible"] is (not v["regressions"] and v["coverage_gain"]>0)
+          def worker(action):
+              if action=="RANK":
+                  best=max(rows,key=lambda v:v["coverage_gain"])
+                  return {"candidate_planes":best["planes"],"points":best["points"],"eligible_count":sum(v["eligible"] for v in rows)}
+              if action=="COLOR":
+                  return {"regressions":sorted([{"planes":v["planes"],"frame":r["frame"],"mae_delta":r["regression"]} for v in rows for r in v["regressions"] if r["metric"]=="mae"],key=lambda r:-r["mae_delta"])}
+              if action=="GATE":
+                  return {"promotion_allowed":any(v["eligible"] for v in rows),"requires_authorized_source":True,"production_green":False}
+              raise ValueError("ACTION_NOT_ALLOWED")
+          remaining=["RANK","COLOR","GATE"]
+          history=[]
+          for attempt in range(1,7):
+              if not remaining:break
+              ledger=hashlib.sha256(canonical({"evidence":a,"history":history}).encode()).hexdigest()
+              prompt="Choose exactly one allowed audit action. Return JSON with action only. No commands. Prefer COLOR when regressions remain, then RANK, then GATE. "+canonical({"allowed":remaining,"observations":history,"variants":[{"planes":v["planes"],"coverage_gain":v["coverage_gain"],"regressions":len(v["regressions"])} for v in rows]})
+              schema={"type":"object","properties":{"action":{"type":"string","enum":remaining}},"required":["action"],"additionalProperties":False}
+              res=get("/v1/chat/completions",{"messages":[{"role":"user","content":prompt}],"temperature":0,"max_tokens":64,"stream":False,"response_format":{"type":"json_schema","schema":schema}},timeout=90)
+              c=res["choices"][0]
+              try:
+                  out=json.loads(c["message"]["content"])
+                  assert c["finish_reason"]=="stop" and set(out)=={"action"} and out["action"] in remaining
+              except (ValueError,TypeError,KeyError,AssertionError):
+                  print("CVP_EDGE_REJECTED",attempt,flush=True)
+                  continue
+              action=out["action"]
+              obs=worker(action)
+              assert obs==worker(action)
+              history.append({"action":action,"ledger_digest":ledger,"observation":obs})
+              remaining.remove(action)
+              print("CVP_EDGE_WORKER_QA",canonical(history[-1]),flush=True)
+          result={"model":"zai-org/glm-edge-1.5b-chat-gguf","quantization":"Q4_K_M","audit_run":a["audit_run"],"accepted_cycles":len(history),"remaining":remaining,"history":history,"seconds":round(time.monotonic()-started,2),"production_green":False,"geometry_updated":False,"next":"AUTHORIZED_SURFACE_AND_COLOR_CORRECTION"}
+          print("CVP_EDGE_AUTONOMOUS_RECEIPT",canonical(result),flush=True)
+          assert not remaining,"GLM_ACTIONS_INCOMPLETE"
+          PY
